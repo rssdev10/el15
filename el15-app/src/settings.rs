@@ -1,6 +1,8 @@
 //! Persistent settings stored under the platform's standard config dir
-//! (`confy` chooses: macOS → `~/Library/Application Support/el15/`, Linux →
-//! `~/.config/el15/`, Windows → `%APPDATA%\el15\`).
+//! (macOS → `~/Library/Application Support/rs.el15/`, Linux →
+//! `~/.config/el15/`, Windows → `%APPDATA%\el15\config\`).
+
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -246,10 +248,17 @@ impl Default for Settings {
 }
 
 const APP: &str = "el15";
-const CFG: &str = "settings";
+const CFG: &str = "settings.toml";
+
+/// The settings file, in the folder that confy used before 2.0. confy's own choice has
+/// changed since, which would lose everybody's settings.
+fn path() -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("rs", "", APP)?;
+    Some(dirs.config_dir().join(CFG))
+}
 
 pub fn load() -> Settings {
-    confy::load(APP, CFG).unwrap_or_default()
+    path().and_then(|p| confy::load_path(p).ok()).unwrap_or_default()
 }
 
 pub fn save(s: &Settings) -> Result<(), confy::ConfyError> {
@@ -257,5 +266,34 @@ pub fn save(s: &Settings) -> Result<(), confy::ConfyError> {
     if cfg!(test) {
         return Ok(());
     }
-    confy::store(APP, CFG, s)
+    let path = path().ok_or_else(|| confy::ConfyError::BadConfigDirectory("no home directory".into()))?;
+    confy::store_path(path, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_stay_in_the_folder_used_by_earlier_versions() {
+        let expected = if cfg!(target_os = "macos") {
+            "Library/Application Support/rs.el15/settings.toml"
+        } else if cfg!(target_os = "windows") {
+            "el15/config/settings.toml"
+        } else {
+            "el15/settings.toml"
+        };
+        let path = path().unwrap();
+        assert!(path.ends_with(expected), "{path:?}");
+    }
+
+    #[test]
+    fn settings_survive_saving_and_loading() {
+        let file = std::env::temp_dir().join(format!("el15-settings-{}.toml", std::process::id()));
+        let settings = Settings { poll_interval_ms: 321, ..Settings::default() };
+        confy::store_path(&file, &settings).unwrap();
+        let loaded: Settings = confy::load_path(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(loaded.poll_interval_ms, 321);
+    }
 }

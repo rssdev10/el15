@@ -60,7 +60,7 @@ alientek-el15 = { path = "../el15/alientek-el15" }
 
 ### Requirements
 
-* Rust stable 1.75 or newer
+* Rust stable 1.92 or newer
 * libusb 1.0:
 
   * macOS: `brew install libusb`

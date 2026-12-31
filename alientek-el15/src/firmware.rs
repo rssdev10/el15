@@ -163,10 +163,10 @@ impl Firmware {
             if usize::from(header[5]) != CHUNK_LEN {
                 return Err(FirmwareError::Format("unexpected packet size"));
             }
-            if let Some(first) = segments.first() {
-                if header[..4] != first.header[..4] || header[10..] != first.header[10..] {
-                    return Err(FirmwareError::Format("the segments do not belong together"));
-                }
+            if let Some(first) = segments.first()
+                && (header[..4] != first.header[..4] || header[10..] != first.header[10..])
+            {
+                return Err(FirmwareError::Format("the segments do not belong together"));
             }
             let size = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
             let max = SEGMENT_AREAS[n % 2].1;

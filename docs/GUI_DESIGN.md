@@ -46,6 +46,8 @@
 - Fan speed (0–5)
 - Current mode name (translated label `label.mode`), e.g. `CC`, `Advanced: LIST`, `Device menu`
 - Firmware version: shown as `HW:X.Y SW:X.Y` after device connects; `---` when disconnected (label `label.dev_versions`)
+- "App update: X.Y.Z" button, left of the OK indicator, only when a newer version of the app is released;
+  opens the GitHub releases page
 - OK/ERR/warning indicator (right-aligned)
 
 ### 2. Measurement Area
@@ -244,7 +246,11 @@ Responsive card-based layout. On wide windows (≥720px), cards are arranged in 
    - "Open Firmware Update" button → opens the dedicated Firmware Update page
 
 4. **About**
-   - App name + version
+   - App name, current version and latest version: "up to date", "checking…", "could not check", or the new
+     version with a **Download** button that opens the GitHub releases page
+   - **Check for updates** button; works also when the automatic check is off
+   - Check for updates automatically (toggle, on by default): at the start and when Settings is opened. A failed check is
+     shown only here. The app never downloads or installs anything itself
    - Repository link (GitHub button opens browser)
 
 Footer: Close button and "Settings are saved automatically."

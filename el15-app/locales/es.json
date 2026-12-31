@@ -149,5 +149,15 @@
   "samples.last": "última",
   "unit.h": "h",
   "unit.min": "m",
-  "unit.s": "s"
+  "unit.s": "s",
+  "update.badge": "App nueva: %{version}",
+  "update.tip": "Hay una nueva versión de esta aplicación. Haga clic para abrir la página de descarga.",
+  "update.current": "Versión actual:",
+  "update.latest": "Última versión:",
+  "update.checking": "comprobando…",
+  "update.up_to_date": "está actualizada",
+  "update.failed": "no se pudo comprobar, ¿hay conexión a internet?",
+  "update.auto": "Buscar actualizaciones automáticamente",
+  "btn.check_updates": "Buscar actualizaciones",
+  "btn.download": "Descargar"
 }

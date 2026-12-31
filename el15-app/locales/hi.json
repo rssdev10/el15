@@ -149,5 +149,15 @@
   "samples.last": "अंतिम",
   "unit.h": "घं",
   "unit.min": "मि",
-  "unit.s": "से"
+  "unit.s": "से",
+  "update.badge": "ऐप अपडेट: %{version}",
+  "update.tip": "इस ऐप का नया संस्करण उपलब्ध है। डाउनलोड पेज खोलने के लिए क्लिक करें।",
+  "update.current": "वर्तमान संस्करण:",
+  "update.latest": "नवीनतम संस्करण:",
+  "update.checking": "जाँच हो रही है…",
+  "update.up_to_date": "अद्यतित है",
+  "update.failed": "जाँच नहीं हो सकी, क्या इंटरनेट चालू है?",
+  "update.auto": "अपडेट अपने आप जाँचें",
+  "btn.check_updates": "अपडेट जाँचें",
+  "btn.download": "डाउनलोड"
 }

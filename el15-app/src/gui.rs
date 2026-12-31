@@ -175,6 +175,11 @@ pub enum Message {
     ClearGraph,
     WindowResized(f32, f32),
     OpenRepo,
+    // ---- Application updates ----
+    CheckUpdates,
+    UpdatesChecked(Result<semver::Version, String>),
+    ToggleCheckUpdates,
+    OpenReleases,
     // ---- Settings ----
     ToggleScpiEnabled,
     SetPollInterval(u64),
@@ -302,6 +307,20 @@ pub struct AppState {
     reconnect_scanning: bool,
     /// Counts connections, to tell a late error of an earlier one.
     link: u64,
+
+    // ---- Application updates ----
+    update_check: UpdateCheck,
+    /// A released version newer than this one. Kept when a later check fails.
+    new_version: Option<semver::Version>,
+}
+
+/// The last look for a newer version of the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateCheck {
+    NotYet,
+    Running,
+    Done,
+    Failed,
 }
 
 
@@ -373,6 +392,8 @@ impl AppState {
             reconnect_pending: false,
             reconnect_scanning: false,
             link: 0,
+            update_check: UpdateCheck::NotYet,
+            new_version: None,
         };
 
         // If a previously connected device ID is saved, do a quick targeted scan
@@ -402,7 +423,12 @@ impl AppState {
         } else {
             Task::none()
         };
-        (s, Task::batch([startup_task, font_task, scpi_start_task]))
+        let update_task: Task<Message> = if settings.check_updates {
+            Task::done(Message::CheckUpdates)
+        } else {
+            Task::none()
+        };
+        (s, Task::batch([startup_task, font_task, scpi_start_task, update_task]))
     }
 
     fn title(&self) -> String {
@@ -1023,7 +1049,13 @@ impl AppState {
                 self.graph_cache.clear(); // its texts are translated too
                 let _ = settings::save(&self.settings);
             }
-            Message::OpenSettings => { info!("open settings"); self.show_settings = true; }
+            Message::OpenSettings => {
+                info!("open settings");
+                self.show_settings = true;
+                if self.settings.check_updates {
+                    return self.update(Message::CheckUpdates);
+                }
+            }
             Message::CloseSettings => { self.show_settings = false; }
             Message::OpenFlashPage => {
                 self.show_settings = false;
@@ -1305,12 +1337,42 @@ impl AppState {
             Message::ChartToggle => {
                 self.chart_height = if self.chart_height > 0.0 { 0.0 } else { 160.0 };
             }
+            Message::CheckUpdates => {
+                if self.update_check == UpdateCheck::Running {
+                    return Task::none();
+                }
+                self.update_check = UpdateCheck::Running;
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(crate::update::latest)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    Message::UpdatesChecked,
+                );
+            }
+            Message::UpdatesChecked(Ok(latest)) => {
+                info!("latest released version: {latest}");
+                self.update_check = UpdateCheck::Done;
+                self.new_version = (latest > crate::update::current()).then_some(latest);
+            }
+            Message::UpdatesChecked(Err(e)) => {
+                warn!("update check failed: {e}");
+                self.update_check = UpdateCheck::Failed;
+            }
+            Message::ToggleCheckUpdates => {
+                self.settings.check_updates = !self.settings.check_updates;
+                let _ = settings::save(&self.settings);
+                if self.settings.check_updates {
+                    return self.update(Message::CheckUpdates);
+                }
+            }
+            Message::OpenReleases => {
+                let _ = open::that(crate::update::RELEASES_PAGE);
+            }
             Message::OpenRepo => {
-                let repo = option_env!("CARGO_PKG_REPOSITORY")
-                    .filter(|url| !url.is_empty())
-                    .unwrap_or("https://github.com/rssdev10/el15");
-
-                let _ = open::that(repo);
+                let _ = open::that(crate::update::REPOSITORY);
             }
             Message::CapTimerToggle => {
                 self.settings.cap.timer_enabled = !self.settings.cap.timer_enabled;
@@ -1579,6 +1641,17 @@ impl AppState {
                 .width(Length::Fill)
                 .clip(true),
                 Space::new().width(8.0),
+                self.new_version.as_ref().map(|v| {
+                    container(tooltip(
+                        button(text(t!("update.badge", version = v)).size(12).wrapping(text::Wrapping::None))
+                            .padding([2, 8])
+                            .on_press(Message::OpenReleases),
+                        text(t!("update.tip")).size(12),
+                        tooltip::Position::Bottom,
+                    )
+                    .style(container::bordered_box))
+                    .padding(iced::Padding::ZERO.right(12.0))
+                }),
                 indicator(&match st.warning {
                         Some(w) => w.to_string(),
                         None if self.last_command_ok => "OK".to_string(),
@@ -2630,6 +2703,21 @@ impl AppState {
         .width(Length::Fill);
 
         // ---- About card ----
+        let latest: Element<'_, Message> = match (self.update_check, &self.new_version) {
+            (UpdateCheck::Running, _) => text(t!("update.checking")).size(13).into(),
+            (_, Some(v)) => row![
+                text(v.to_string()).size(13).color(COLOR_LOAD_ON),
+                button(text(t!("btn.download")).size(12))
+                    .padding([3, 8])
+                    .on_press(Message::OpenReleases),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
+            (UpdateCheck::Done, None) => text(t!("update.up_to_date")).size(13).into(),
+            (UpdateCheck::Failed, None) => text(t!("update.failed")).size(13).into(),
+            (UpdateCheck::NotYet, None) => text("—").size(13).into(),
+        };
         let about_card = container(
             column![
                 row![
@@ -2638,7 +2726,20 @@ impl AppState {
                     text("ⓘ").size(20)
                 ].align_y(iced::Alignment::Center),
                 Space::new().height(10.0),
-                text(format!("{} v{}", t!("app.title"), env!("CARGO_PKG_VERSION"))).size(13),
+                text(t!("app.title")).size(13),
+                text(format!("{} {}", t!("update.current"), env!("CARGO_PKG_VERSION"))).size(13),
+                row![text(t!("update.latest")).size(13), latest]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                button(text(t!("btn.check_updates")).size(12))
+                    .padding([3, 8])
+                    .on_press_maybe((self.update_check != UpdateCheck::Running).then_some(Message::CheckUpdates)),
+                row![
+                    text(t!("update.auto")).size(13).width(Length::Fill),
+                    button(text(on_off(self.settings.check_updates)).size(12))
+                        .padding([4, 12])
+                        .on_press(Message::ToggleCheckUpdates),
+                ].spacing(12).align_y(iced::Alignment::Center),
                 row![
                     text(t!("settings.repository")).size(13),
                     button(text("GitHub").size(12))
@@ -3158,7 +3259,44 @@ mod tests {
             reconnect_pending: false,
             reconnect_scanning: false,
             link: 0,
+            update_check: UpdateCheck::NotYet,
+            new_version: None,
         }
+    }
+
+    #[test]
+    fn only_a_newer_release_is_announced() {
+        let mut state = test_state();
+        let mut check = |answer| {
+            let _ = state.update(Message::CheckUpdates);
+            assert_eq!(state.update_check, UpdateCheck::Running);
+            let _ = state.update(Message::UpdatesChecked(answer));
+            (state.update_check, state.new_version.clone())
+        };
+        let newer = semver::Version::new(999, 0, 0);
+        assert_eq!(check(Ok(crate::update::current())), (UpdateCheck::Done, None));
+        assert_eq!(check(Ok(semver::Version::new(0, 0, 1))), (UpdateCheck::Done, None));
+        assert_eq!(check(Ok(newer.clone())), (UpdateCheck::Done, Some(newer.clone())));
+        // Without a network the known version stays announced.
+        assert_eq!(check(Err("offline".into())), (UpdateCheck::Failed, Some(newer)));
+    }
+
+    #[test]
+    fn opening_the_settings_checks_for_updates() {
+        let mut state = test_state();
+        let _ = state.update(Message::OpenSettings);
+        assert!(state.show_settings && state.update_check == UpdateCheck::Running);
+    }
+
+    #[test]
+    fn updates_can_be_checked_by_hand_when_the_automatic_check_is_off() {
+        let mut state = test_state();
+        assert!(state.settings.check_updates);
+        let _ = state.update(Message::ToggleCheckUpdates);
+        let _ = state.update(Message::OpenSettings);
+        assert!(!state.settings.check_updates && state.update_check == UpdateCheck::NotYet);
+        let _ = state.update(Message::CheckUpdates);
+        assert_eq!(state.update_check, UpdateCheck::Running);
     }
 
     #[test]
@@ -3726,6 +3864,7 @@ mod tests {
     /// Draws every screen in every language to PNG files, to look for text that is cut off or
     /// does not fit. Run it alone, because the language is global:
     /// `EL15_SCREENS=<dir> cargo test -p el15-app render_screens -- --ignored`
+    /// `EL15_LANG=ru` draws only one language.
     #[test]
     #[ignore = "writes images for a person to look at"]
     fn render_screens() {
@@ -3759,7 +3898,8 @@ mod tests {
             s.last_status = Some(st);
             s
         };
-        for (lang, ..) in i18n::LANGUAGES {
+        let only = std::env::var("EL15_LANG").ok();
+        for (lang, ..) in i18n::LANGUAGES.iter().filter(|(l, ..)| only.as_deref().is_none_or(|o| o == *l)) {
             i18n::set_language(lang);
             let mut screens = vec![
                 ("cc", normal, in_mode(ModeKind::CC, false)),
@@ -3788,6 +3928,22 @@ mod tests {
             let mut s = in_mode(ModeKind::CC, false);
             s.show_settings = true;
             screens.push(("settings_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_settings = true;
+            s.new_version = Some(semver::Version::new(0, 12, 34));
+            screens.push(("settings_update_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_settings = true;
+            s.update_check = UpdateCheck::Failed;
+            screens.push(("settings_offline_min", min, s));
+            for (name, size, mode) in [
+                ("update", normal, Mode::CC),
+                ("update_report_min", min, Mode::AutoTestReport),
+            ] {
+                let mut s = on_screen(reading(mode, true));
+                s.new_version = Some(semver::Version::new(0, 12, 34));
+                screens.push((name, size, s));
+            }
             let mut s = in_mode(ModeKind::CC, false);
             s.show_flash_page = true;
             screens.push(("flash_empty_min", min, s));

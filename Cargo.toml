@@ -60,6 +60,10 @@ sys-locale = "0.3"
 iced = { version = "0.14", features = ["tokio", "advanced", "canvas", "image"] }
 iced_test = "0.14"
 
+# Update check
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+semver = "1"
+
 # File picker
 rfd = "0.18"
 

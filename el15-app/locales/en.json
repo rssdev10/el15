@@ -149,5 +149,15 @@
   "samples.last": "last",
   "unit.h": "h",
   "unit.min": "m",
-  "unit.s": "s"
+  "unit.s": "s",
+  "update.badge": "App update: %{version}",
+  "update.tip": "A new version of this application is available. Click to open its download page.",
+  "update.current": "Current version:",
+  "update.latest": "Latest version:",
+  "update.checking": "checking…",
+  "update.up_to_date": "up to date",
+  "update.failed": "could not check, is there an internet connection?",
+  "update.auto": "Check for updates automatically",
+  "btn.check_updates": "Check for updates",
+  "btn.download": "Download"
 }

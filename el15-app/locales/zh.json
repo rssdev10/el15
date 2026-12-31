@@ -149,5 +149,15 @@
   "samples.last": "最新",
   "unit.h": "时",
   "unit.min": "分",
-  "unit.s": "秒"
+  "unit.s": "秒",
+  "update.badge": "软件更新: %{version}",
+  "update.tip": "本应用有新版本。点击打开下载页面。",
+  "update.current": "当前版本:",
+  "update.latest": "最新版本:",
+  "update.checking": "正在检查…",
+  "update.up_to_date": "已是最新",
+  "update.failed": "检查失败，请确认网络连接",
+  "update.auto": "自动检查更新",
+  "btn.check_updates": "检查更新",
+  "btn.download": "下载"
 }

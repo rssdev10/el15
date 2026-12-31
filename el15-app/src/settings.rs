@@ -14,6 +14,9 @@ pub struct Settings {
     pub language: String,
     pub poll_interval_ms: u64,
     pub auto_connect: bool,
+    /// Look for a newer release of the application at the start and when the settings are opened.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
     pub logging_paused: bool,
     pub last_device_id: Option<String>,
     pub last_export_dir: Option<std::path::PathBuf>,
@@ -25,6 +28,10 @@ pub struct Settings {
     pub graph: GraphSettings,
     pub window_width: f32,
     pub window_height: f32,
+}
+
+fn default_check_updates() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -222,6 +229,7 @@ impl Default for Settings {
             poll_interval_ms: 200,
             auto_connect: true,
             logging_paused: false,
+            check_updates: default_check_updates(),
             last_device_id: None,
             last_export_dir: None,
             last_mode: ModeKind::CC,
@@ -285,6 +293,16 @@ mod tests {
         };
         let path = path().unwrap();
         assert!(path.ends_with(expected), "{path:?}");
+    }
+
+    /// Settings of an earlier version must not be reset for lack of a new field.
+    #[test]
+    fn settings_without_the_update_check_still_load() {
+        let text = toml::to_string(&Settings { poll_interval_ms: 321, ..Settings::default() }).unwrap();
+        let old = text.replace("check_updates = true\n", "");
+        assert_ne!(old, text);
+        let loaded: Settings = toml::from_str(&old).unwrap();
+        assert!(loaded.check_updates && loaded.poll_interval_ms == 321);
     }
 
     #[test]

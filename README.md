@@ -83,6 +83,8 @@ On macOS, build `dist/EL15.app` and `dist/EL15.dmg` for your Mac with:
 ./packaging/macos/create_app_bundle.sh --release --dmg
 ```
 
+Then open the DMG and drag EL15 to Applications; see [`packaging/README.md`](packaging/README.md).
+
 ## Command-line examples
 
 ```bash

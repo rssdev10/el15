@@ -450,10 +450,10 @@ impl AppState {
             if let Some((target, _)) = pending.filter(|(t, _)| Some(*t) != device_mode) {
                 warn!("mode switch to {target:?} refused: the load is on");
             }
-            if let Some(mode) = device_mode {
-                if pending.is_some() || mode != self.settings.last_mode || self.last_status.is_none() {
-                    self.adopt_device_mode(mode, st);
-                }
+            if let Some(mode) = device_mode
+                && (pending.is_some() || mode != self.settings.last_mode || self.last_status.is_none())
+            {
+                self.adopt_device_mode(mode, st);
             }
             return ModeSync::Done;
         }
@@ -621,13 +621,13 @@ impl AppState {
                         let tick_ms = self.settings.poll_interval_ms as u128;
                         let bucket = (secs - 1500) / 2000;
                         let bucket_start = 1500 + bucket * 2000;
-                        if secs >= bucket_start && secs < bucket_start + tick_ms {
-                            if let Some(dev) = self.device.clone() {
-                                info!("retrying mode switch to {:?} (elapsed {}ms)", target, secs);
-                                let frames = vec![build_mode_cmd(target.to_proto())];
-                                self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                                return send_frames(dev, frames);
-                            }
+                        if secs >= bucket_start && secs < bucket_start + tick_ms
+                            && let Some(dev) = self.device.clone()
+                        {
+                            info!("retrying mode switch to {:?} (elapsed {}ms)", target, secs);
+                            let frames = vec![build_mode_cmd(target.to_proto())];
+                            self.pause_poll_ticks = self.pause_ticks_for(frames.len());
+                            return send_frames(dev, frames);
                         }
                     }
                 }
@@ -639,26 +639,26 @@ impl AppState {
                     // ---- BT watchdog -----------------------------------------------
                     // If a probe was sent and there is still no response after 3 s,
                     // treat the connection as dead and initiate a reconnect.
-                    if let Some(sent_at) = self.handshake_sent_at {
-                        if sent_at.elapsed() > Duration::from_secs(3) {
-                            warn!("watchdog: probe timeout — forcing reconnect");
-                            self.handshake_sent_at = None;
-                            self.bt_healthy = false;
-                            self.reconnect_pending = true;
-                            // Drop our device reference so the Arc can eventually
-                            // be fully released, then emit Disconnected to drive the
-                            // reconnect path.
-                            if let Some(owned) = self.device.take() {
-                                return Task::perform(
-                                    async move {
-                                        if let Ok(d) = Arc::try_unwrap(owned) {
-                                            let _ = d.disconnect().await;
-                                        }
-                                        Message::Disconnected
-                                    },
-                                    |m| m,
-                                );
-                            }
+                    if let Some(sent_at) = self.handshake_sent_at
+                        && sent_at.elapsed() > Duration::from_secs(3)
+                    {
+                        warn!("watchdog: probe timeout — forcing reconnect");
+                        self.handshake_sent_at = None;
+                        self.bt_healthy = false;
+                        self.reconnect_pending = true;
+                        // Drop our device reference so the Arc can eventually
+                        // be fully released, then emit Disconnected to drive the
+                        // reconnect path.
+                        if let Some(owned) = self.device.take() {
+                            return Task::perform(
+                                async move {
+                                    if let Ok(d) = Arc::try_unwrap(owned) {
+                                        let _ = d.disconnect().await;
+                                    }
+                                    Message::Disconnected
+                                },
+                                |m| m,
+                            );
                         }
                     }
                     // If no status packet received for 5 s and no probe is in flight,
@@ -715,21 +715,21 @@ impl AppState {
             }
             Message::ScanResult(list) => {
                 info!("scan -> {} EL15 devices", list.len());
-                if let Some(want) = &self.settings.last_device_id {
-                    if let Some(d) = list.iter().find(|d| &d.id == want) {
-                        self.selected_device = Some(DeviceChoice {
-                            id: d.id.clone(),
-                            label: d.display_label(),
-                        });
-                    }
+                if let Some(want) = &self.settings.last_device_id
+                    && let Some(d) = list.iter().find(|d| &d.id == want)
+                {
+                    self.selected_device = Some(DeviceChoice {
+                        id: d.id.clone(),
+                        label: d.display_label(),
+                    });
                 }
-                if self.selected_device.is_none() {
-                    if let Some(d) = list.first() {
-                        self.selected_device = Some(DeviceChoice {
-                            id: d.id.clone(),
-                            label: d.display_label(),
-                        });
-                    }
+                if self.selected_device.is_none()
+                    && let Some(d) = list.first()
+                {
+                    self.selected_device = Some(DeviceChoice {
+                        id: d.id.clone(),
+                        label: d.display_label(),
+                    });
                 }
                 self.devices = list;
                 // Auto-connect if enabled and not already connected
@@ -950,17 +950,17 @@ impl AppState {
                 let Ok(value) = self.setpoint_input.parse::<f32>() else { return Task::none() };
                 // Check for drastic change when load is ON
                 let load_on = self.last_status.as_ref().map(|s| s.load_on).unwrap_or(false);
-                if load_on {
-                    if let Some(current_sp) = stored_setpoint(&self.settings, mode) {
-                        let ratio = if current_sp.abs() > 1e-6 {
-                            (value / current_sp).max(current_sp / value)
-                        } else {
-                            f32::INFINITY
-                        };
-                        if ratio > 10.0 {
-                            self.show_confirm = true;
-                            return Task::none();
-                        }
+                if load_on
+                    && let Some(current_sp) = stored_setpoint(&self.settings, mode)
+                {
+                    let ratio = if current_sp.abs() > 1e-6 {
+                        (value / current_sp).max(current_sp / value)
+                    } else {
+                        f32::INFINITY
+                    };
+                    if ratio > 10.0 {
+                        self.show_confirm = true;
+                        return Task::none();
                     }
                 }
                 return self.apply_setpoint();
@@ -1182,15 +1182,15 @@ impl AppState {
                 self.scpi_port_input = s;
             }
             Message::ApplyScpiPort => {
-                if let Ok(port) = self.scpi_port_input.trim().parse::<u16>() {
-                    if port > 0 {
-                        let was_running = self.scpi_server_task.is_some();
-                        self.stop_scpi_server();
-                        self.settings.scpi.port = port;
-                        let _ = settings::save(&self.settings);
-                        if was_running {
-                            self.start_scpi_server();
-                        }
+                if let Ok(port) = self.scpi_port_input.trim().parse::<u16>()
+                    && port > 0
+                {
+                    let was_running = self.scpi_server_task.is_some();
+                    self.stop_scpi_server();
+                    self.settings.scpi.port = port;
+                    let _ = settings::save(&self.settings);
+                    if was_running {
+                        self.start_scpi_server();
                     }
                 }
             }

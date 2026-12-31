@@ -1241,7 +1241,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "el15-app"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "alientek-el15",
  "anyhow",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "el15-scpi"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "alientek-el15",
  "chrono",
@@ -4214,7 +4214,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scpi-test"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

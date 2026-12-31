@@ -249,7 +249,7 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
     println!("  mode <MODE>    - CC|CV|CR|CP|CAP|DCR");
     println!("  set <VALUE>    - set setpoint (float)");
     println!("  raw <HEX>      - send raw hex bytes (e.g. af070308003f)");
-    println!("  lock           - send lock command");
+    println!("  lock           - lock the buttons (also switches the load off)");
     println!("  info           - print characteristics info");
     println!("  quit / exit    - disconnect and exit");
     println!();
@@ -317,8 +317,11 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
                     let cmd_bytes = build_mode_cmd(m);
                     match dev.send(&cmd_bytes).await {
                         Ok(()) => {
-                            mode_byte.store(m as u8, Ordering::Relaxed);
+                            // Unknown until the next status packet: the device refuses
+                            // the change while the load is on.
+                            mode_byte.store(0, Ordering::Relaxed);
                             println!("  >> MODE {:?} sent ({:02x?})", m, cmd_bytes);
+                            let _ = dev.poll().await;
                         }
                         Err(e) => println!("  !! send failed: {e}"),
                     }
@@ -326,7 +329,7 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
             }
             "set" | "s" => {
                 let Some(mode) = Mode::from_byte(mode_byte.load(Ordering::Relaxed)) else {
-                    println!("  !! mode not known yet: send `poll` or `mode <MODE>` first");
+                    println!("  !! mode not known yet: send `poll` first");
                     continue;
                 };
                 match arg.parse::<f32>() {

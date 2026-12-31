@@ -289,6 +289,19 @@ Only after "Continue" does flashing actually begin.
 
 Enabled only while an upgrade is running.
 
+## Mode and Setpoint Safety
+
+The device refuses a mode change while the load is on, but applies the next setpoint to its current
+mode (100 meant as Ω would become 12 A). So:
+
+- **On connect** the first status packet decides. Load off: the saved mode is sent, then its setpoint.
+  Load on: the GUI takes over the device's mode and setpoint and sends nothing.
+- **A setpoint** is sent only while the device reports the selected mode; after a mode button, only
+  once the new mode is confirmed. An invalid value is refused, not clamped.
+- **Enable Load** and DCR **Start** switch the mode first if the device is in another one, and leave the
+  load off; press again once the mode is confirmed.
+- **A mode change on the front panel** or by SCPI also replaces the value in the setpoint field.
+
 ## Disconnection Detection
 - When a BLE poll command fails (device powered off), the app detects disconnection.
 - The DeviceEvent::Disconnected stream event also triggers cleanup.

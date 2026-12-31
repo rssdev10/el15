@@ -145,24 +145,23 @@ for most round values. †
 
 | Command | Bytes                    | Response                               |
 | ------- | ------------------------ | -------------------------------------- |
-| Init    | `AF FF FF 00 00 53`     | 8-byte firmware version packet         |
+| Init    | `AF FF FF 00 00 53`     | 8-byte device type packet              |
 | Info    | `AF 07 03 07 00 40`     | 15-byte device name packet             |
+| Version | `AF 07 03 02 00 45`     | 9-byte version packet                  |
 
-#### Init response — firmware version (8 bytes)
+#### Init response — device type (8 bytes)
 
-`DF FF FF <status> <hw_byte> <b1> <b2> <sw_byte>`
+`DF FF FF 00 02 07 03 17`: opcode `00`, length `02`, device type `07 03`, checksum `17`.
 
-Observed from HCI log: `DF FF FF 00 02 07 03 17`
+Earlier versions of this document read the length and the checksum as "HW 2.0" and "SW 1.7". They
+only happened to match.
 
-| Byte   | Value  | Field       | Encoding                                            |
-| ------ | ------ | ----------- | --------------------------------------------------- |
-| 0..3   | `DF FF FF` | header  | Mirrors the Init command header prefix              |
-| 3      | `00`   | status      | 0x00 = success                                      |
-| 4      | `02`   | hw_byte     | Reverse-nibble BCD: major = low nibble, minor = high nibble. `0x02` → HW 2.0 |
-| 5–6    | `07 03`| reserved    | Protocol version or device sub-type                 |
-| 7      | `17`   | sw_byte     | Normal BCD: major = high nibble, minor = low nibble. `0x17` → SW 1.7. Also satisfies checksum (sum of all 8 bytes ≡ 0 mod 256) |
+#### Version response (9 bytes)
 
-Implementation: `alientek_el15::parse_firmware_version(data)` → `Some(FirmwareVersion { hw_major: 2, hw_minor: 0, sw_major: 1, sw_minor: 7 })` for the example above, displayed as `HW:2.0 SW:1.7`. A packet with a wrong checksum gives `None`.
+`DF 07 03 02 03 00 11 14 ED` (read from the device): status `00`, firmware `0x11` = 17 = 1.7,
+hardware `0x14` = 20 = 2.0.
+
+Implementation: `alientek_el15::parse_firmware_version(data)`, displayed as `HW:2.0 SW:1.7`.
 
 > **Implementation note:** btleplug uses an internal `broadcast::channel` for notifications. The
 > notification stream receiver must be obtained (via `peripheral.notifications().await`) *before*
@@ -282,7 +281,7 @@ The `alientek-el15` library emits these events from the notification stream:
 | Variant                      | Trigger                                               |
 | ---------------------------- | ----------------------------------------------------- |
 | `Status(Status)`             | 28-byte notification with header `DF 07 03 08` and a valid checksum; `parse_status_packet` returns a `ParseError` otherwise and the packet only appears as `RawNotification` |
-| `FirmwareVersion(FirmwareVersion)` | Init response with header `DF FF FF`; parsed by `parse_firmware_version` |
+| `FirmwareVersion(FirmwareVersion)` | Version response (`DF 07 03 02`); parsed by `parse_firmware_version` |
 | `CapCurrent(f32)`            | CAP discharge-current reply `DF 07 03 0A 04 <f32>`, in Amps |
 | `RawNotification(Vec<u8>)`   | Every notification, unfiltered (for debugging)        |
 | `Disconnected`               | GATT notification stream ends                         |
@@ -326,7 +325,7 @@ means *read*, `len > 0` means *write*.
 | ------ | ----------------------- | ---------------- | -------------------------------- |
 | `0x00` | code `03`               | code `03`        | invalid                          |
 | `0x01` | code `00`               | —                | accepted, no observed effect     |
-| `0x02` | 3 bytes `00 11 14`      | —                | software and hardware version ×10: `0x11` = 17 = 1.7, `0x14` = 20 = 2.0 † |
+| `0x02` | 3 bytes `00 11 14`      | —                | firmware and hardware version ×10: `0x11` = 17 = 1.7, `0x14` = 20 = 2.0 |
 | `0x03` | —                       | `len=1` mode     | set mode                         |
 | `0x04` | —                       | `len=4` f32      | set setpoint (CC/CV/CR/CP only)  |
 | `0x05` | code `04`               | `len=4` f32 A    | **set CAP discharge current**    |

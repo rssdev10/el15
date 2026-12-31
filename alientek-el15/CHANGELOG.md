@@ -32,6 +32,9 @@ Compared with `el15-bt` 0.1.4:
   carries packets that passed; the rest still arrive as `RawNotification`.
 - `parse_firmware_version` returns a `FirmwareVersion` (it displays as before,
   `HW:2.0 SW:1.7`) instead of a `String`, and so does `DeviceEvent::FirmwareVersion`.
+  It is read with the new `CMD_GET_VERSION` (`0x02`), which `init_handshake` also sends. Before,
+  the length and checksum bytes of the init reply were taken for the version, so it always read
+  HW 2.0 / SW 1.7.
   It and `parse_cap_current` now check the reply's checksum and exact length.
 - `Status` keeps measurements only. Removed: `raw_hex`, `crc_pass`, `valid` (see
   `RawNotification` and `ParseError`), `mode_name`, `setpoint_unit`, `setpoint_decimals` and

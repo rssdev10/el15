@@ -31,7 +31,7 @@ use uuid::{uuid, Uuid};
 use crate::error::{Error, Result};
 use crate::protocol::{
     parse_cap_current, parse_status_packet, parse_firmware_version, FirmwareVersion, Status,
-    STATUS_HEADER, POLL_PKT, CMD_INIT, CMD_INFO, CMD_GET_CAP_CURRENT, INTER_COMMAND_GAP,
+    STATUS_HEADER, POLL_PKT, CMD_INIT, CMD_INFO, CMD_GET_VERSION, CMD_GET_CAP_CURRENT, INTER_COMMAND_GAP,
 };
 
 const SCAN_DURATION: Duration = Duration::from_secs(5);
@@ -477,13 +477,14 @@ impl Device {
         self.send(&CMD_GET_CAP_CURRENT).await
     }
 
-    /// Send the init handshake and info request to wake up the device's
+    /// Send the init handshake, info and version requests to wake up the device's
     /// full status reporting (temperature, setpoint, etc.).
     ///
-    /// The two frames go out [`INTER_COMMAND_GAP`] apart, like every write.
+    /// The three frames go out [`INTER_COMMAND_GAP`] apart, like every write.
     pub async fn init_handshake(&self) -> Result<()> {
         self.send(&CMD_INIT).await?;
         self.send(&CMD_INFO).await?;
+        self.send(&CMD_GET_VERSION).await?;
         Ok(())
     }
 

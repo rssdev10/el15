@@ -4,9 +4,9 @@
 
 mod cli;
 mod cli_run;
+mod flash;
 mod graph;
 mod gui;
-mod hid_flash;
 mod i18n;
 mod logging;
 mod settings;
@@ -24,13 +24,13 @@ fn main() -> anyhow::Result<()> {
     // On Windows with `windows_subsystem = "windows"`, re-attach to the parent
     // console when running in CLI mode so output is visible.
     #[cfg(target_os = "windows")]
-    if args.no_gui || args.list_usb || args.scan || args.flash.is_some() || args.debug {
+    if args.is_cli() {
         unsafe { winapi::um::wincon::AttachConsole(winapi::um::wincon::ATTACH_PARENT_PROCESS); }
     }
 
     logging::init(args.verbose, args.log.as_deref(), args.verbose_ble, args.verbose_gui)?;
 
-    if args.no_gui || args.list_usb || args.scan || args.flash.is_some() || args.debug {
+    if args.is_cli() {
         // CLI / headless mode: handle one-shot subcommands or run SCPI server.
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(cli_run::run(args))

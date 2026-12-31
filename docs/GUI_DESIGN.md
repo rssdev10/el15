@@ -254,30 +254,34 @@ Dedicated secondary page accessed from Settings > Maintenance > "Open Firmware U
 1. **Title**: "Firmware Update"
 2. **Upgrade steps card** (bordered box with numbered instructions)
 3. **DFU connection status** (bordered box):
-   - "DFU device: Ready" (green) — when a DFU USB device is detected
+   - "DFU device: Ready" (green) with hardware version and serial number — the device answers as in DFU mode
+   - "USB connected, but not in DFU mode" (amber) with the reason — found, but no valid answer
    - "DFU device: Not detected" (amber) — when no DFU device found
    - Polled every 2 seconds while on this page
-4. **Firmware file**: label showing selected filename or "No file selected"
+4. **Firmware file**: label showing selected filename or "No file selected". The file is checked when
+   selected: "File OK" with hardware version and build date (green), or why it cannot be used (red)
 5. **Select Firmware File** button
 6. **Start Upgrade** / **Stop** buttons
 7. **Helper text** (when Start Upgrade is disabled):
    - No file + no DFU: "Select a firmware file and connect the device in DFU mode before starting the upgrade."
    - No file only: "Select a firmware file before starting the upgrade."
    - No DFU only: "Start Upgrade is disabled until a DFU device is detected."
-8. **Progress bar**
-9. **Status text** (progress %, error, or completion message)
+   - File is for other hardware: the reason
+8. **Progress bar** (of the current segment; an update has two)
+9. **Status text** (stage and %, error, or "written" with the advice to turn the device off and on)
 10. **Close** button
 
 ### Start Upgrade Button Rules
 
 Disabled unless ALL of:
-- A firmware file is selected
-- A DFU device is detected and ready
+- A valid firmware file is selected
+- A device in DFU mode is connected, and the file is for its hardware
 - No firmware upgrade is currently running
 
 ### Confirmation Dialog
 
 Before flashing begins, a confirmation dialog appears:
+- Firmware, device (hardware, serial number) and the image to be written
 - Warning that firmware update may interrupt the device
 - Device must be in DFU mode
 - USB/power must not be disconnected
@@ -287,7 +291,8 @@ Only after "Continue" does flashing actually begin.
 
 ### Stop Button
 
-Enabled only while an upgrade is running.
+Enabled only while an upgrade is running. Before erasing begins it stops at once. After that the old
+firmware is gone, so the first press shows a warning and the second one stops.
 
 ## Mode and Setpoint Safety
 

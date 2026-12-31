@@ -14,7 +14,7 @@ use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
 use crate::cli::Cli;
-use crate::hid_flash;
+use crate::flash;
 use crate::usb;
 
 pub async fn run(args: Cli) -> Result<()> {
@@ -27,22 +27,16 @@ pub async fn run(args: Cli) -> Result<()> {
     }
 
     if args.dfu_probe {
-        hid_flash::probe_device()?;
+        flash::probe_device()?;
         return Ok(());
     }
 
+    if let Some(fw) = &args.flash_check {
+        return flash::check(fw);
+    }
+
     if let Some(fw) = &args.flash {
-        // Flash via HID (same VID/PID stays in DFU mode; STM32 DFU is not used)
-        hid_flash::hid_flash_with_progress(fw, args.verbose_flash, |progress| {
-            let pct = (progress * 100.0) as u32;
-            if pct.is_multiple_of(5) {
-                eprint!("\rFlashing: {}%  ", pct);
-            }
-            true
-        })
-        .with_context(|| format!("HID flash {}", fw.display()))?;
-        eprintln!("\rFlashing: 100% — done");
-        return Ok(());
+        return flash::run(fw, args.yes, args.verbose_flash).await;
     }
 
     if args.scan {

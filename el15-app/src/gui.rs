@@ -476,7 +476,7 @@ impl AppState {
                             if let Some(dev) = self.device.clone() {
                                 info!("retrying mode switch to {:?} (elapsed {}ms)", target, secs);
                                 let mut frames = vec![build_mode_cmd(target.to_proto())];
-                                if let Some(f) = stored_setpoint(&self.settings, target).and_then(setpoint_frame) {
+                                if let Some(f) = stored_setpoint(&self.settings, target).and_then(|v| setpoint_frame(target, v)) {
                                     frames.push(f);
                                 }
                                 self.pause_poll_ticks = self.pause_ticks_for(frames.len());
@@ -668,7 +668,7 @@ impl AppState {
                     // after a reconnect until the user manually clicks a mode button.
                     let mode = self.settings.last_mode.to_proto();
                     let setpoint = stored_setpoint(&self.settings, self.settings.last_mode)
-                        .and_then(setpoint_frame);
+                        .and_then(|v| setpoint_frame(self.settings.last_mode, v));
                     return Task::perform(
                         async move {
                             let _ = d.init_handshake().await;
@@ -830,7 +830,7 @@ impl AppState {
                     self.pause_poll_ticks = 3;
                     let mut frames = vec![build_mode_cmd(mk.to_proto())];
                     // Also send the stored setpoint so device uses our value.
-                    if let Some(f) = stored_setpoint(&self.settings, mk).and_then(setpoint_frame) {
+                    if let Some(f) = stored_setpoint(&self.settings, mk).and_then(|v| setpoint_frame(mk, v)) {
                         frames.push(f);
                     }
                     // CAP's discharge current never appears in the status
@@ -871,7 +871,7 @@ impl AppState {
                 info!("apply setpoint {} for mode {:?}", value, mode);
                 store_setpoint(&mut self.settings, mode, value);
                 let _ = settings::save(&self.settings);
-                if let (Some(dev), Some(frame)) = (self.device.clone(), setpoint_frame(value)) {
+                if let (Some(dev), Some(frame)) = (self.device.clone(), setpoint_frame(mode, value)) {
                     return Task::perform(
                         async move {
                             let _ = dev.send(&frame).await;
@@ -906,7 +906,7 @@ impl AppState {
                                     }
                                     Err(_) => stored_setpoint(&self.settings, mode),
                                 };
-                                if let Some(f) = sp.and_then(setpoint_frame) {
+                                if let Some(f) = sp.and_then(|v| setpoint_frame(mode, v)) {
                                     frames.push(f);
                                 }
                             }
@@ -1316,7 +1316,7 @@ impl AppState {
                 let value = clamp_setpoint(mode, value);
                 store_setpoint(&mut self.settings, mode, value);
                 let _ = settings::save(&self.settings);
-                if let (Some(dev), Some(frame)) = (self.device.clone(), setpoint_frame(value)) {
+                if let (Some(dev), Some(frame)) = (self.device.clone(), setpoint_frame(mode, value)) {
                     return Task::perform(
                         async move {
                             let _ = dev.send(&frame).await;
@@ -2729,8 +2729,8 @@ fn store_setpoint(s: &mut Settings, mode: ModeKind, value: f32) {
 }
 
 /// The setpoint frame, or `None` (logged) for a value the device must not get.
-fn setpoint_frame(value: f32) -> Option<Vec<u8>> {
-    build_set_setpoint_cmd(value)
+fn setpoint_frame(mode: ModeKind, value: f32) -> Option<Vec<u8>> {
+    build_set_setpoint_cmd(mode.to_proto(), value)
         .map_err(|e| warn!("not sending setpoint: {e}"))
         .ok()
 }
@@ -2749,13 +2749,11 @@ fn clamp_setpoint(mode: ModeKind, v: f32) -> f32 {
 
 /// Returns (min, max) allowed setpoint for the given mode.
 fn setpoint_range(mode: ModeKind) -> (f32, f32) {
-    match mode {
-        ModeKind::CC  => (0.0, 12.0),
-        ModeKind::CV  => (0.1, 60.0),
-        ModeKind::CR  => (0.1, 7500.0),
-        ModeKind::CP  => (0.0, 150.0),
-        ModeKind::CAP => (0.1, 60.0),
-        ModeKind::DCR => (20.0, 12000.0),
+    match mode.to_proto().setpoint_range() {
+        Some(range) => range,
+        // No BLE setpoint: the cutoff voltage (V) and the first test current (mA).
+        None if mode == ModeKind::CAP => (0.1, 60.0),
+        None => (20.0, 12000.0),
     }
 }
 
@@ -3261,7 +3259,7 @@ mod tests {
         // The CAP parameter frame must be the 0x05 opcode, not 0x04.
         let cap_frame = build_set_cap_current_cmd(5.0).unwrap();
         assert_eq!(cap_frame[3], 0x05);
-        let setpoint_frame = build_set_setpoint_cmd(5.0).unwrap();
+        let setpoint_frame = build_set_setpoint_cmd(Mode::CC, 5.0).unwrap();
         assert_eq!(setpoint_frame[3], 0x04);
         assert_ne!(cap_frame, setpoint_frame);
     }

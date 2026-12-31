@@ -1,5 +1,6 @@
 //! CLI / headless mode entry point.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,12 +196,17 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
     }
     println!();
 
+    // Mode byte of the last status packet; `set` needs the mode for its limits.
+    let mode_byte = Arc::new(AtomicU8::new(0));
+    let mode_byte_bg = mode_byte.clone();
+
     // Print events in background
     let dev_bg = dev.clone();
     tokio::spawn(async move {
         while let Some(ev) = events.next().await {
             match ev {
                 DeviceEvent::Status(s) => {
+                    mode_byte_bg.store(s.mode_byte, Ordering::Relaxed);
                     let extra = if s.mode_byte == 0x0A {
                         format!(" DCR: I1={:.1}mA I2={:.1}mA R={:.1}mΩ", s.dcr_i1 * 1000.0, s.dcr_i2 * 1000.0, s.dcr_mohm)
                     } else if s.mode_byte == 0x02 {
@@ -310,14 +316,21 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
                 if let Some(m) = mode {
                     let cmd_bytes = build_mode_cmd(m);
                     match dev.send(&cmd_bytes).await {
-                        Ok(()) => println!("  >> MODE {:?} sent ({:02x?})", m, cmd_bytes),
+                        Ok(()) => {
+                            mode_byte.store(m as u8, Ordering::Relaxed);
+                            println!("  >> MODE {:?} sent ({:02x?})", m, cmd_bytes);
+                        }
                         Err(e) => println!("  !! send failed: {e}"),
                     }
                 }
             }
             "set" | "s" => {
+                let Some(mode) = Mode::from_byte(mode_byte.load(Ordering::Relaxed)) else {
+                    println!("  !! mode not known yet: send `poll` or `mode <MODE>` first");
+                    continue;
+                };
                 match arg.parse::<f32>() {
-                    Ok(v) => match build_set_setpoint_cmd(v) {
+                    Ok(v) => match build_set_setpoint_cmd(mode, v) {
                         Ok(cmd_bytes) => match dev.send(&cmd_bytes).await {
                             Ok(()) => println!("  >> SETPOINT {v} sent ({:02x?})", cmd_bytes),
                             Err(e) => println!("  !! send failed: {e}"),

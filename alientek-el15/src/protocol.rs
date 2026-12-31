@@ -159,6 +159,19 @@ impl Mode {
         }
     }
 
+    /// Lowest and highest setpoint the device accepts, in the mode's unit: CC 0–12 A,
+    /// CV 0.1–60 V, CR 0.1–7500 Ω, CP 0–150 W. `None` for modes whose setpoint cannot be
+    /// set with [`build_set_setpoint_cmd`].
+    pub fn setpoint_range(self) -> Option<(f32, f32)> {
+        match self {
+            Mode::CC => Some((0.0, 12.0)),
+            Mode::CV => Some((0.1, 60.0)),
+            Mode::CR => Some((0.1, 7500.0)),
+            Mode::CP => Some((0.0, 150.0)),
+            _ => None,
+        }
+    }
+
     /// CAP and DCR: the battery-capacity and internal-resistance tests.
     pub fn is_advanced(self) -> bool {
         matches!(self, Mode::CAP | Mode::DCR)
@@ -410,19 +423,22 @@ pub enum InvalidValue {
     /// NaN or infinite.
     #[error("{0} is not a finite number")]
     NotFinite(f32),
-    /// Below zero.
-    #[error("{0} is negative")]
-    Negative(f32),
+    /// Below the device's limit for this command.
+    #[error("{value} is below the minimum {min}")]
+    BelowMin { value: f32, min: f32 },
     /// Above the device's limit for this command.
     #[error("{value} is above the maximum {max}")]
     AboveMax { value: f32, max: f32 },
+    /// The mode has no setpoint that can be set over BLE.
+    #[error("mode {0} has no setpoint")]
+    NoSetpoint(Mode),
 }
 
-fn check_value(value: f32, max: f32) -> Result<f32, InvalidValue> {
+fn check_value(value: f32, min: f32, max: f32) -> Result<f32, InvalidValue> {
     if !value.is_finite() {
         Err(InvalidValue::NotFinite(value))
-    } else if value < 0.0 {
-        Err(InvalidValue::Negative(value))
+    } else if value < min {
+        Err(InvalidValue::BelowMin { value, min })
     } else if value > max {
         Err(InvalidValue::AboveMax { value, max })
     } else {
@@ -438,16 +454,17 @@ fn f32_cmd(prefix: &[u8; 5], value: f32) -> Vec<u8> {
     v
 }
 
-/// Highest setpoint of any mode: CR's 7500 Ω. The per-mode limits (CC 12 A, CV 60 V,
-/// CR 7500 Ω, CP 150 W) are the caller's to apply; this one only keeps absurd values off
-/// the wire.
-pub const SETPOINT_MAX: f32 = 7500.0;
-
-/// Build a "set setpoint" command (CC/CV/CR/CP), in the mode's unit.
+/// Build a "set setpoint" command for `mode`, in the mode's unit.
 ///
-/// Fails for NaN, infinity, a negative value or one above [`SETPOINT_MAX`].
-pub fn build_set_setpoint_cmd(value: f32) -> Result<Vec<u8>, InvalidValue> {
-    let value = check_value(value, SETPOINT_MAX)?;
+/// The device applies the value to whatever mode it is in, so `mode` must be the mode
+/// the device is in (or is being switched to). It selects the limits of
+/// [`Mode::setpoint_range`]; it is not part of the frame.
+///
+/// Fails for NaN, infinity, a value outside the mode's range, or a mode without a BLE
+/// setpoint (use [`build_set_cap_current_cmd`] for CAP).
+pub fn build_set_setpoint_cmd(mode: Mode, value: f32) -> Result<Vec<u8>, InvalidValue> {
+    let (min, max) = mode.setpoint_range().ok_or(InvalidValue::NoSetpoint(mode))?;
+    let value = check_value(value, min, max)?;
     Ok(f32_cmd(&CMD_SETPOINT_PREFIX, value))
 }
 
@@ -458,7 +475,7 @@ pub const CAP_CURRENT_MAX_A: f32 = 12.0;
 ///
 /// Fails for NaN, infinity, a negative value or one above [`CAP_CURRENT_MAX_A`].
 pub fn build_set_cap_current_cmd(amps: f32) -> Result<Vec<u8>, InvalidValue> {
-    let amps = check_value(amps, CAP_CURRENT_MAX_A)?;
+    let amps = check_value(amps, 0.0, CAP_CURRENT_MAX_A)?;
     Ok(f32_cmd(&CMD_SET_CAP_CURRENT_PREFIX, amps))
 }
 
@@ -547,7 +564,7 @@ mod tests {
 
     #[test]
     fn build_setpoint_cmd_layout() {
-        let cmd = build_set_setpoint_cmd(2.5).unwrap();
+        let cmd = build_set_setpoint_cmd(Mode::CC, 2.5).unwrap();
         assert_eq!(&cmd[..5], &CMD_SETPOINT_PREFIX);
         assert_eq!(cmd.len(), 10);
         let f = f32::from_le_bytes([cmd[5], cmd[6], cmd[7], cmd[8]]);
@@ -576,7 +593,7 @@ mod tests {
             build_set_cap_current_cmd(99.0),
             Err(InvalidValue::AboveMax { value: 99.0, max: CAP_CURRENT_MAX_A })
         );
-        assert_eq!(build_set_cap_current_cmd(-1.0), Err(InvalidValue::Negative(-1.0)));
+        assert_eq!(build_set_cap_current_cmd(-1.0), Err(InvalidValue::BelowMin { value: -1.0, min: 0.0 }));
         assert!(matches!(build_set_cap_current_cmd(f32::NAN), Err(InvalidValue::NotFinite(_))));
         // The limits themselves are accepted.
         let hi = build_set_cap_current_cmd(CAP_CURRENT_MAX_A).unwrap();
@@ -586,16 +603,34 @@ mod tests {
     }
 
     #[test]
-    fn setpoint_rejects_values_that_are_not_numbers() {
-        assert!(matches!(build_set_setpoint_cmd(f32::NAN), Err(InvalidValue::NotFinite(_))));
-        assert_eq!(
-            build_set_setpoint_cmd(f32::INFINITY),
-            Err(InvalidValue::NotFinite(f32::INFINITY))
-        );
-        assert_eq!(build_set_setpoint_cmd(-0.5), Err(InvalidValue::Negative(-0.5)));
-        assert!(build_set_setpoint_cmd(SETPOINT_MAX + 1.0).is_err());
-        assert!(build_set_setpoint_cmd(SETPOINT_MAX).is_ok());
-        assert!(build_set_setpoint_cmd(0.0).is_ok());
+    fn setpoint_is_checked_against_the_mode() {
+        for mode in [Mode::CC, Mode::CV, Mode::CR, Mode::CP] {
+            let (min, max) = mode.setpoint_range().unwrap();
+            assert!(build_set_setpoint_cmd(mode, min).is_ok());
+            assert!(build_set_setpoint_cmd(mode, max).is_ok());
+            assert_eq!(
+                build_set_setpoint_cmd(mode, max + 1.0),
+                Err(InvalidValue::AboveMax { value: max + 1.0, max })
+            );
+            assert_eq!(
+                build_set_setpoint_cmd(mode, -0.5),
+                Err(InvalidValue::BelowMin { value: -0.5, min })
+            );
+            for bad in [f32::NAN, f32::INFINITY] {
+                assert!(matches!(build_set_setpoint_cmd(mode, bad), Err(InvalidValue::NotFinite(_))));
+            }
+        }
+        // 100 is a fine resistance, not a fine current; 0 Ω would mean full current.
+        assert!(build_set_setpoint_cmd(Mode::CR, 100.0).is_ok());
+        assert!(build_set_setpoint_cmd(Mode::CC, 100.0).is_err());
+        assert!(build_set_setpoint_cmd(Mode::CR, 0.0).is_err());
+    }
+
+    #[test]
+    fn modes_without_a_ble_setpoint_are_rejected() {
+        for mode in [Mode::CAP, Mode::DCR, Mode::ADV] {
+            assert_eq!(build_set_setpoint_cmd(mode, 1.0), Err(InvalidValue::NoSetpoint(mode)));
+        }
     }
 
     #[test]
@@ -635,7 +670,7 @@ mod tests {
 
     #[test]
     fn build_setpoint_10_matches_hci() {
-        let cmd = build_set_setpoint_cmd(10.0).unwrap();
+        let cmd = build_set_setpoint_cmd(Mode::CC, 10.0).unwrap();
         assert_eq!(cmd, vec![0xAF, 0x07, 0x03, 0x04, 0x04, 0x00, 0x00, 0x20, 0x41, 0xDE]);
     }
 

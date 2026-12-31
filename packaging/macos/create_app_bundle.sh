@@ -104,6 +104,7 @@ if [[ "$CREATE_DMG" == true ]]; then
     ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
     ln -s /Applications "$STAGE/Applications"
     cp "$SCRIPT_DIR/README-unsigned.txt" "$STAGE/Read me first.txt"
-    hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$OUTPUT_DIR/$APP_NAME.dmg"
+    # ULMO (LZMA, macOS 10.15 or newer) is about 30% smaller than the usual UDZO.
+    hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format ULMO "$OUTPUT_DIR/$APP_NAME.dmg"
     echo "DMG:  $OUTPUT_DIR/$APP_NAME.dmg"
 fi

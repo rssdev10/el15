@@ -57,7 +57,8 @@ rust-i18n = "4"
 sys-locale = "0.3"
 
 # GUI
-iced = { version = "0.14", features = ["tokio", "advanced", "canvas", "image"] }
+# "image-without-codecs": the only picture is the PNG window icon.
+iced = { version = "0.14", features = ["tokio", "advanced", "canvas", "image-without-codecs"] }
 iced_test = "0.14"
 
 # Update check

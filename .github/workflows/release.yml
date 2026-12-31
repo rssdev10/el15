@@ -210,7 +210,8 @@ jobs:
           mv dist/EL15.dmg "dist/${{ matrix.platform.dmg }}"
           # Wrap CLI tools + app + docs into a single full archive.
           mkdir -p dist/el15
-          cp "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}" dist/el15/
+          # A link: a second copy of the program would double the archive.
+          ln -s EL15.app/Contents/MacOS/el15 dist/el15/el15
           cp "target/${{ matrix.platform.target }}/release/scpi-test" dist/el15/
           cp -R docs dist/el15/docs
           cp README.md LICENSE dist/el15/

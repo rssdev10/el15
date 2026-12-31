@@ -43,6 +43,8 @@ Compared with `el15-bt` 0.1.4:
   `Device::watch_central_events` (it exposed btleplug's event type).
 - `Error` is `#[non_exhaustive]` and keeps only the variants the crate returns:
   `Bluetooth`, `NoAdapter`, `CharacteristicNotFound`, `Timeout`.
+- New: `Mode::is_selectable`. The docs of `CMD_LOCK` and `build_mode_cmd` now say that Lock also
+  switches the load off, and that a mode change is refused while the load is on.
 - New exports: `STATUS_LEN`, `CAP_CURRENT_HEADER`, `FAN_SPEED_MAX`.
 - Bluetooth LE is the default feature `ble`; without it the crate needs no Bluetooth stack or
   async runtime and depends only on `thiserror`. `INTER_COMMAND_GAP` moved to `protocol` and

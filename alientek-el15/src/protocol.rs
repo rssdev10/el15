@@ -31,7 +31,7 @@ pub const CMD_INFO: [u8; 6] = [0xAF, 0x07, 0x03, 0x07, 0x00, 0x40];
 pub const CMD_LOAD_ON: [u8; 7]  = [0xAF, 0x07, 0x03, 0x09, 0x01, 0x04, 0x39];
 /// Switch the load off.
 pub const CMD_LOAD_OFF: [u8; 7] = [0xAF, 0x07, 0x03, 0x09, 0x01, 0x00, 0x3D];
-/// Lock the front panel.
+/// Lock the front panel. This also switches the load **off**: the command sets both states.
 pub const CMD_LOCK: [u8; 7]     = [0xAF, 0x07, 0x03, 0x09, 0x01, 0x01, 0x3C];
 
 /// Prefix of a "set mode" command — append the mode byte + checksum.
@@ -157,6 +157,11 @@ impl Mode {
             Mode::CP  => ("W", 2, "Power"),
             _ => ("", 3, ""),
         }
+    }
+
+    /// Whether [`build_mode_cmd`] can select this mode. The others are only reported.
+    pub fn is_selectable(self) -> bool {
+        matches!(self, Mode::CC | Mode::CV | Mode::CR | Mode::CP | Mode::CAP | Mode::DCR)
     }
 
     /// Lowest and highest setpoint the device accepts, in the mode's unit: CC 0–12 A,
@@ -408,6 +413,10 @@ pub fn parse_status_packet(data: &[u8]) -> Result<Status, ParseError> {
 // ---------------------------------------------------------------------------
 
 /// Build a "set mode" command.
+///
+/// The device refuses it while the load is on, and for modes that are not
+/// [selectable](Mode::is_selectable). It still applies the next setpoint to the mode it is
+/// in, so send one only after a [`Status`] reports the new mode.
 pub fn build_mode_cmd(mode: Mode) -> Vec<u8> {
     let mut v = Vec::with_capacity(7);
     v.extend_from_slice(&CMD_MODE_PREFIX);
@@ -624,6 +633,15 @@ mod tests {
         assert!(build_set_setpoint_cmd(Mode::CR, 100.0).is_ok());
         assert!(build_set_setpoint_cmd(Mode::CC, 100.0).is_err());
         assert!(build_set_setpoint_cmd(Mode::CR, 0.0).is_err());
+    }
+
+    #[test]
+    fn every_mode_with_a_setpoint_is_selectable() {
+        for mode in (0..=u8::MAX).filter_map(Mode::from_byte) {
+            assert!(mode.is_selectable() || mode.setpoint_range().is_none(), "{mode}");
+        }
+        assert!(Mode::CAP.is_selectable() && Mode::DCR.is_selectable());
+        assert!(!Mode::ADV.is_selectable() && !Mode::DT.is_selectable());
     }
 
     #[test]

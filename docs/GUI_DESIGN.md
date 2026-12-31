@@ -197,7 +197,9 @@ command exists that could transmit them. Those editors are commented out in `bat
 ### Setpoint Validation
 - Out-of-range values are highlighted with a red border around the setpoint block.
 - The "Set" button is disabled when the value is out of range.
-- The Load ON button is also disabled when the setpoint is invalid.
+- The Load ON button is also disabled when the setpoint is invalid; in CAP mode, when the discharge
+  current is. Load ON is never sent without its parameter, because the device would start with the
+  previous one. Load OFF is always available.
 - The valid range hint is shown in the setpoint label.
 
 ## Window Title
@@ -217,7 +219,8 @@ Responsive card-based layout. On wide windows (≥720px), cards are arranged in 
 1. **Application**
    - Theme (dropdown: Light/Dark)
    - Language (dropdown)
-   - Poll interval (dropdown: 50/100/200/500/1000/2000 ms; helper text below)
+   - Poll interval (dropdown: 50/100/200/500/1000/2000 ms; helper text below).
+     Commands are written at least 120 ms apart, so 50 and 100 ms give about 8 samples/s
    - Auto-connect to first EL15 (toggle)
    - History retention (text input + "Set"; seconds, clamped to 60–86400, default 86400 = 24 h;
      helper text below). Bounds the shared sample buffer used by both the graph and CSV export.

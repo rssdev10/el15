@@ -386,6 +386,49 @@ impl AppState {
         format!("{} v{}", t!("app.title"), env!("CARGO_PKG_VERSION"))
     }
 
+    /// Whether the parameter the load would start with is one the device accepts.
+    fn load_parameter_valid(&self) -> bool {
+        match self.settings.last_mode {
+            ModeKind::CAP => is_cap_current_valid(&self.settings.cap.current_input),
+            mode => is_setpoint_valid(&self.setpoint_input, mode),
+        }
+    }
+
+    /// The commands that switch the load on, or `None` when its parameter is invalid.
+    ///
+    /// Without the parameter the device would start with its previous one, so then
+    /// nothing at all may be sent.
+    fn load_on_frames(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mode = self.settings.last_mode;
+        // Re-send mode + parameter to ensure the device uses the user-selected mode
+        // (guards against a lost earlier mode command).
+        let mut frames = vec![build_mode_cmd(mode.to_proto())];
+        match mode {
+            // The setpoint may not have been applied yet, so take it from the text input.
+            ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
+                let sp = match self.setpoint_input.parse::<f32>() {
+                    Ok(v) => {
+                        let v = clamp_setpoint(mode, v);
+                        store_setpoint(&mut self.settings, mode, v);
+                        let _ = settings::save(&self.settings);
+                        v
+                    }
+                    Err(_) => stored_setpoint(&self.settings, mode)?,
+                };
+                frames.push(setpoint_frame(mode, sp)?);
+            }
+            // CAP has its own opcode; it ignores the ordinary setpoint command.
+            ModeKind::CAP => {
+                let amps = self.settings.cap.current_input.parse::<f32>().ok()?;
+                frames.push(cap_current_frame(amps)?);
+            }
+            // DCR takes its parameters from the front panel.
+            ModeKind::DCR => {}
+        }
+        frames.push(CMD_LOAD_ON.to_vec());
+        Some(frames)
+    }
+
     /// How many poll ticks to skip while a burst of `frames` commands is sent.
     ///
     /// A burst takes `(frames - 1) * INTER_COMMAND_GAP` to drain, and a poll
@@ -884,47 +927,16 @@ impl AppState {
             Message::ToggleLoad => {
                 let want_on = !self.last_status.as_ref().map(|s| s.load_on).unwrap_or(false);
                 info!("toggle load -> {}", if want_on {"ON"} else {"OFF"});
-                let bytes = if want_on { CMD_LOAD_ON } else { CMD_LOAD_OFF };
                 if let Some(dev) = self.device.clone() {
-                    let mode = self.settings.last_mode;
-                    let mut frames: Vec<Vec<u8>> = Vec::new();
-                    if want_on {
-                        // Re-send mode + parameter to ensure the device uses the
-                        // user-selected mode (guards against a lost earlier
-                        // mode command).
-                        frames.push(build_mode_cmd(mode.to_proto()));
-                        match mode {
-                            // CC/CV/CR/CP: the setpoint may not have been
-                            // applied yet, so take it from the text input.
-                            ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
-                                let sp = match self.setpoint_input.parse::<f32>() {
-                                    Ok(v) => {
-                                        let v = clamp_setpoint(mode, v);
-                                        store_setpoint(&mut self.settings, mode, v);
-                                        let _ = settings::save(&self.settings);
-                                        Some(v)
-                                    }
-                                    Err(_) => stored_setpoint(&self.settings, mode),
-                                };
-                                if let Some(f) = sp.and_then(|v| setpoint_frame(mode, v)) {
-                                    frames.push(f);
-                                }
-                            }
-                            // CAP has its own opcode. Sending the ordinary
-                            // setpoint here used to push a stale value from
-                            // `setpoint_input` that the device silently ignores,
-                            // wasting a slot in the burst and costing the load
-                            // command its turn.
-                            ModeKind::CAP => {
-                                if let Some(f) = self.settings.cap.current_input.parse::<f32>().ok().and_then(cap_current_frame) {
-                                    frames.push(f);
-                                }
-                            }
-                            // DCR takes its parameters from the front panel.
-                            ModeKind::DCR => {}
-                        }
-                    }
-                    frames.push(bytes.to_vec());
+                    let frames = if want_on {
+                        let Some(frames) = self.load_on_frames() else {
+                            warn!("load stays off: invalid parameter");
+                            return Task::none();
+                        };
+                        frames
+                    } else {
+                        vec![CMD_LOAD_OFF.to_vec()]
+                    };
                     // Pause polls so the burst doesn't race one on the same
                     // characteristic (same as SetMode).
                     self.pause_poll_ticks = self.pause_ticks_for(frames.len());
@@ -1534,7 +1546,7 @@ impl AppState {
             let on = st.load_on;
             let label = if on { t!("btn.disable_load").to_string() } else { t!("btn.enable_load").to_string() };
             let color = if on { COLOR_LOAD_ON } else { Color::from_rgb(0.85, 0.55, 0.10) };
-            let setpoint_ok = on || is_setpoint_valid(&self.setpoint_input, self.settings.last_mode);
+            let setpoint_ok = on || self.load_parameter_valid();
             let mut b = button(
                     row![
                         text(label).size(14).color(Color::WHITE),
@@ -1940,12 +1952,7 @@ impl AppState {
                 // controls but were never transmitted anywhere.
 
                 // Line 1: discharge current — editable, and actually sent.
-                let current_valid = self
-                    .settings
-                    .cap
-                    .current_input
-                    .parse::<f32>()
-                    .is_ok_and(|a| (0.0..=CAP_CURRENT_MAX_A).contains(&a));
+                let current_valid = is_cap_current_valid(&self.settings.cap.current_input);
                 let mut set_current_btn =
                     button(text(t!("btn.set")).size(11)).padding([3, 8]);
                 if current_valid && self.device.is_some() {
@@ -2768,6 +2775,11 @@ fn is_setpoint_valid(input: &str, mode: ModeKind) -> bool {
     }
 }
 
+/// Check if the CAP discharge current input is a value the device accepts.
+fn is_cap_current_valid(input: &str) -> bool {
+    input.parse::<f32>().is_ok_and(|a| (0.0..=CAP_CURRENT_MAX_A).contains(&a))
+}
+
 /// Get the stored setpoint for a mode. Returns None for CAP/DCR (device-managed).
 fn stored_setpoint(settings: &Settings, mode: ModeKind) -> Option<f32> {
     match mode {
@@ -3188,6 +3200,42 @@ mod tests {
         state.settings.cap.current_input = "-3".to_string();
         let _ = state.update(Message::ApplyCapCurrent);
         assert_eq!(state.settings.cap.current_input, "0.000");
+    }
+
+    #[test]
+    fn cap_load_stays_off_without_a_valid_current() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CAP;
+        for bad in ["", "abc", "99", "-1", "nan"] {
+            state.settings.cap.current_input = bad.to_string();
+            assert!(!state.load_parameter_valid(), "{bad:?}");
+            assert_eq!(state.load_on_frames(), None, "{bad:?}");
+        }
+        state.settings.cap.current_input = "2.5".to_string();
+        assert!(state.load_parameter_valid());
+        assert_eq!(
+            state.load_on_frames().unwrap(),
+            vec![
+                build_mode_cmd(Mode::CAP),
+                build_set_cap_current_cmd(2.5).unwrap(),
+                CMD_LOAD_ON.to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_on_never_goes_out_without_its_setpoint() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CC;
+        // Unparsable input falls back to the stored setpoint, which is bad here too.
+        state.setpoint_input = "abc".to_string();
+        state.settings.defaults.cc_amps = f32::NAN;
+        assert_eq!(state.load_on_frames(), None);
+        state.settings.defaults.cc_amps = 1.0;
+        assert_eq!(
+            state.load_on_frames().unwrap()[1],
+            build_set_setpoint_cmd(Mode::CC, 1.0).unwrap()
+        );
     }
 
     #[test]

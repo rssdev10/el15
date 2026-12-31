@@ -128,7 +128,18 @@ Implementation: `Device::init_handshake()`.
 | Status | Meaning                                      |
 | ------ | -------------------------------------------- |
 | 0x00   | Success                                      |
-| 0x06   | Error (bad checksum / malformed command)     |
+| 0x01   | Refused: mode change while the load is on, a mode that cannot be selected, or a name the Bluetooth module rejected † |
+| 0x02   | First byte is not `AF` †                     |
+| 0x03   | Not a `07 03` command, or opcode `00`        |
+| 0x04   | Wrong payload length                         |
+| 0x05   | Unknown opcode (`0B` and above)              |
+| 0x06   | Bad checksum                                 |
+
+† Read from the code of firmware 1.7 (see [Firmware analysis](#firmware-analysis)), not observed on
+the device.
+
+The reply to `0x09` (load) carries **no** status: its byte is the low byte of the CAP current, `00`
+for most round values. †
 
 ### Init / Info
 
@@ -187,6 +198,14 @@ not necessarily `EL15`.
 | Load OFF | `AF 07 03 09 01 00 3D`        |
 | Lock     | `AF 07 03 09 01 01 3C`        |
 
+The payload is a set of bits, and every command sets all of them †:
+
+| Bit    | Meaning                                                                   |
+| ------ | ------------------------------------------------------------------------- |
+| `0x01` | Buttons locked. Clear unlocks                                             |
+| `0x02` | Acts on the device's screen, probably "back" (unconfirmed)                |
+| `0x04` | Load on. Clear switches it **off**, so the Lock command above does too; `05` locks and keeps it on |
+
 ### Set mode
 
 `AF 07 03 03 01 <mode> <checksum>` (7 bytes) where `<mode>` is one of:
@@ -205,10 +224,20 @@ not necessarily `EL15`.
 | CR        | 0x11 | Constant resistance              |
 | CP        | 0x19 | Constant power                   |
 
+Only CC, CV, CR, CP, CAP and DCR can be selected; the other modes are only reported. A mode change
+is refused (status `01`) while the load is on. †
+
 ### Set setpoint
 
 `AF 07 03 04 04 <f32 LE> <checksum>` (10 bytes) — IEEE-754 little-endian
 4-byte float in the unit appropriate for the active mode (A / V / Ω / W).
+
+The device clamps the value to CC 0–12 A, CV 0.1–60 V, CR 0.1–7500 Ω or CP 0–150 W. †
+
+**The value goes to whatever mode the device is in.** If a mode change was refused or lost, `10`
+meant as Ohms becomes 10 A. Send a setpoint for a new mode only after a status packet reports that
+mode. The firmware picks the target from bits 3–4 of the mode byte alone, so in CAP a setpoint also
+overwrites the stored CC current, and in DCR the stored CV voltage. †
 
 ## Status packet (28 bytes)
 
@@ -292,7 +321,7 @@ means *read*, `len > 0` means *write*.
 | ------ | ----------------------- | ---------------- | -------------------------------- |
 | `0x00` | code `03`               | code `03`        | invalid                          |
 | `0x01` | code `00`               | —                | accepted, no observed effect     |
-| `0x02` | 3 bytes `00 11 14`      | —                | **unidentified** (constant)      |
+| `0x02` | 3 bytes `00 11 14`      | —                | software and hardware version ×10: `0x11` = 17 = 1.7, `0x14` = 20 = 2.0 † |
 | `0x03` | —                       | `len=1` mode     | set mode                         |
 | `0x04` | —                       | `len=4` f32      | set setpoint (CC/CV/CR/CP only)  |
 | `0x05` | code `04`               | `len=4` f32 A    | **set CAP discharge current**    |
@@ -308,9 +337,11 @@ Acknowledgement status byte (`DF 07 03 <cmd> 01 <status>`):
 | Status | Meaning                                  |
 | ------ | ---------------------------------------- |
 | `0x00` | accepted                                 |
+| `0x01` | refused †                                |
 | `0x03` | invalid command                          |
 | `0x04` | command exists, wrong payload length     |
 | `0x05` | unknown command                          |
+| `0x06` | bad checksum                             |
 
 ## Operational notes
 
@@ -475,6 +506,17 @@ it for data offsets. Always locate segment headers by pattern matching.
 # Interactive HID probe shell
 ./el15 --no-gui --dfu-probe
 ```
+
+## Firmware analysis
+
+Facts marked † come from reading the command handler of firmware 1.7 (`atk_el15_v1.7.atk`), to check
+this protocol for gaps. They agree with everything measured on the device, but were not tried on it
+themselves. Other firmware versions may differ.
+
+- The handler accepts opcodes `00`–`0A` only, so the command map above is complete for this version.
+- There is no command for Dynamic, Advanced, Scan or Power mode, for the CAP cutoff and timer, or
+  for the DCR currents and timer.
+- `0x06` also renames the Bluetooth module, to `<name>_BLE`.
 
 ## Reference
 

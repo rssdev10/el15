@@ -109,7 +109,7 @@
   "flash.title": "Firmware Update",
   "flash.no_file": "No file selected",
   "flash.progress": "Uploading…",
-  "flash.done": "Upgrade complete.",
+  "flash.done": "Everything was written. Turn the device off and on, then check that it starts and shows readings.",
   "flash.error": "Error",
   "flash.step_header": "Upgrade steps:",
   "flash.step_1": "1. Connect EL15 to PC via Type-C. Low power may prevent startup.",
@@ -125,5 +125,14 @@
   "flash.help_no_dfu": "Start Upgrade is disabled until a DFU device is detected.",
   "flash.help_no_file_no_dfu": "Select a firmware file and connect the device in DFU mode before starting the upgrade.",
   "flash.confirm_title": "Confirm Firmware Update",
-  "flash.confirm_msg": "Firmware update may interrupt the device. Ensure the device is in DFU mode and do not disconnect USB/power during the process."
+  "flash.confirm_msg": "Firmware update may interrupt the device. Ensure the device is in DFU mode and do not disconnect USB/power during the process.",
+  "flash.dfu_no_answer": "USB connected, but not in DFU mode",
+  "flash.file_ok": "File OK",
+  "flash.file_bad": "This file cannot be used",
+  "flash.erasing": "Erasing…",
+  "flash.starting": "Starting…",
+  "flash.stop_warning": "The old firmware is already erased. Stopping now leaves the device without firmware. Press Stop again to stop anyway.",
+  "flash.confirm_firmware": "Firmware:",
+  "flash.confirm_device": "Device:",
+  "flash.confirm_image": "Image to write:"
 }

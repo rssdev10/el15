@@ -145,24 +145,23 @@ for most round values. †
 
 | Command | Bytes                    | Response                               |
 | ------- | ------------------------ | -------------------------------------- |
-| Init    | `AF FF FF 00 00 53`     | 8-byte firmware version packet         |
+| Init    | `AF FF FF 00 00 53`     | 8-byte device type packet              |
 | Info    | `AF 07 03 07 00 40`     | 15-byte device name packet             |
+| Version | `AF 07 03 02 00 45`     | 9-byte version packet                  |
 
-#### Init response — firmware version (8 bytes)
+#### Init response — device type (8 bytes)
 
-`DF FF FF <status> <hw_byte> <b1> <b2> <sw_byte>`
+`DF FF FF 00 02 07 03 17`: opcode `00`, length `02`, device type `07 03`, checksum `17`.
 
-Observed from HCI log: `DF FF FF 00 02 07 03 17`
+Earlier versions of this document read the length and the checksum as "HW 2.0" and "SW 1.7". They
+only happened to match.
 
-| Byte   | Value  | Field       | Encoding                                            |
-| ------ | ------ | ----------- | --------------------------------------------------- |
-| 0..3   | `DF FF FF` | header  | Mirrors the Init command header prefix              |
-| 3      | `00`   | status      | 0x00 = success                                      |
-| 4      | `02`   | hw_byte     | Reverse-nibble BCD: major = low nibble, minor = high nibble. `0x02` → HW 2.0 |
-| 5–6    | `07 03`| reserved    | Protocol version or device sub-type                 |
-| 7      | `17`   | sw_byte     | Normal BCD: major = high nibble, minor = low nibble. `0x17` → SW 1.7. Also satisfies checksum (sum of all 8 bytes ≡ 0 mod 256) |
+#### Version response (9 bytes)
 
-Implementation: `alientek_el15::parse_firmware_version(data)` → `Some(FirmwareVersion { hw_major: 2, hw_minor: 0, sw_major: 1, sw_minor: 7 })` for the example above, displayed as `HW:2.0 SW:1.7`. A packet with a wrong checksum gives `None`.
+`DF 07 03 02 03 00 11 14 ED` (read from the device): status `00`, firmware `0x11` = 17 = 1.7,
+hardware `0x14` = 20 = 2.0.
+
+Implementation: `alientek_el15::parse_firmware_version(data)`, displayed as `HW:2.0 SW:1.7`.
 
 > **Implementation note:** btleplug uses an internal `broadcast::channel` for notifications. The
 > notification stream receiver must be obtained (via `peripheral.notifications().await`) *before*
@@ -282,7 +281,7 @@ The `alientek-el15` library emits these events from the notification stream:
 | Variant                      | Trigger                                               |
 | ---------------------------- | ----------------------------------------------------- |
 | `Status(Status)`             | 28-byte notification with header `DF 07 03 08` and a valid checksum; `parse_status_packet` returns a `ParseError` otherwise and the packet only appears as `RawNotification` |
-| `FirmwareVersion(FirmwareVersion)` | Init response with header `DF FF FF`; parsed by `parse_firmware_version` |
+| `FirmwareVersion(FirmwareVersion)` | Version response (`DF 07 03 02`); parsed by `parse_firmware_version` |
 | `CapCurrent(f32)`            | CAP discharge-current reply `DF 07 03 0A 04 <f32>`, in Amps |
 | `RawNotification(Vec<u8>)`   | Every notification, unfiltered (for debugging)        |
 | `Disconnected`               | GATT notification stream ends                         |
@@ -326,7 +325,7 @@ means *read*, `len > 0` means *write*.
 | ------ | ----------------------- | ---------------- | -------------------------------- |
 | `0x00` | code `03`               | code `03`        | invalid                          |
 | `0x01` | code `00`               | —                | accepted, no observed effect     |
-| `0x02` | 3 bytes `00 11 14`      | —                | software and hardware version ×10: `0x11` = 17 = 1.7, `0x14` = 20 = 2.0 † |
+| `0x02` | 3 bytes `00 11 14`      | —                | firmware and hardware version ×10: `0x11` = 17 = 1.7, `0x14` = 20 = 2.0 |
 | `0x03` | —                       | `len=1` mode     | set mode                         |
 | `0x04` | —                       | `len=4` f32      | set setpoint (CC/CV/CR/CP only)  |
 | `0x05` | code `04`               | `len=4` f32 A    | **set CAP discharge current**    |
@@ -410,9 +409,21 @@ Acknowledgement status byte (`DF 07 03 <cmd> 01 <status>`):
 
 ## USB HID DFU Protocol
 
-The device exposes a USB HID interface (VID=`0x2e3c`, PID=`0x5745`, Usage Page `0xFF00`)
-used for firmware flashing. The same VID/PID is present in **normal** and **DFU** mode — the
-device does NOT enumerate as a standard STM32 DFU device (`0x0483:0xDF11`).
+In DFU mode the device exposes a USB HID interface (VID=`0x2e3c`, PID=`0x5745`, Usage Page `0xFF00`)
+used for firmware updates. It does NOT enumerate as a standard STM32 DFU device (`0x0483:0xDF11`).
+
+Implementation: `alientek-el15/src/firmware.rs` (Cargo feature `flash`).
+
+How this was established:
+
+- The packets come from a USB capture of ALIENTEK's updater writing firmware 1.7. Replaying the
+  captured replies to our implementation makes it send the same 6777 packets, byte for byte (the
+  updater repeats the first query; we send it once). Our implementation has also written firmware 1.7
+  to a real HW 2.0 device, which works afterwards.
+- The file format and the memory layout come from the 1.7 file itself.
+- The device side (the bootloader) is not part of the `.atk` file, so its checks are unknown.
+- The application in the 1.7 file contains no USB HID descriptor, so the HID interface probably
+  exists in DFU mode only. Not confirmed on the device.
 
 ### Entering DFU mode
 
@@ -422,8 +433,9 @@ Two methods:
 
 ### HID reports
 
-- **64-byte** IN/OUT reports, no Report ID prefix.
-- 1-byte Feature report (unused in flashing).
+- **64-byte** IN/OUT reports, padded with zeros, no report ID. HID libraries such as hidapi expect
+  an extra leading `00` (= no report ID) when writing, so they are given 65 bytes.
+- 1-byte Feature report (unused).
 
 ### Packet format
 
@@ -435,81 +447,77 @@ AF <cmd> <sub> <len> [<data[len]>] <csum>
 
 Checksum: `csum = (256 - (sum_of_all_preceding_bytes % 256)) % 256`
 
-Responses use `DF` prefix.
+Replies have the same form with `DF` instead of `AF`, and repeat `<cmd>` and `<sub>`.
 
-### DFU command sequence
+### Command sequence
 
-The firmware is split into **two segments**. Each segment follows the same pattern:
-AF11 (header) → AF12 (erase) → AF13 (data) → AF14 (commit). Then a final AF15 to verify/reboot.
+An image has **two segments**. Each is sent as AF11 (header) → AF12 (erase) → AF13 (data) →
+AF14 (commit). A final AF15 starts the new firmware.
 
-| Step | Cmd | Packet | Description |
-|------|-----|--------|-------------|
-| 1 | Query | `AF 10 00 00 41` | Query device info. Response has device serial. |
-| 2 | Seg-1 header | `AF 11 00 0D <seg1_hdr> <csum>` | Send 13-byte segment-1 header from `.atk` file. |
-| 3 | Seg-1 erase | `AF 12 00 00 3F` | Erase segment-1 flash area (~2 s). |
-| 4 | Seg-1 data | `AF 13 <addr> <len> <data…> <csum>` | Write 56-byte chunks. `addr` cycles `0x00..0xFF`. |
-| 5 | Seg-1 commit | `AF 14 00 00 3D` | Commit segment 1. |
-| 6 | Seg-2 header | `AF 11 00 0D <seg2_hdr> <csum>` | Send 13-byte segment-2 header from `.atk` file. |
-| 7 | Seg-2 erase | `AF 12 00 00 3F` | Erase segment-2 flash area (~5 s). |
-| 8 | Seg-2 data | `AF 13 <addr> <len> <data…> <csum>` | Write segment-2 data. `addr` resets to `0x00`. |
-| 9 | Seg-2 commit | `AF 14 00 00 3D` | Commit segment 2. |
-| 10 | Verify | `AF 15 00 01 <verify_byte> <csum>` | Verify and reboot. Device reboots with new firmware. |
+| Step | Packet | Reply | Description |
+|------|--------|-------|-------------|
+| Query | `AF 10 00 00 41` | `DF 10 00 <len> <hw[4]> <2 unknown> <serial[12]> …` | Hardware ID and ASCII serial number. Changes nothing. |
+| Header | `AF 11 00 0D <13-byte header> <csum>` | `DF 11 00 01 <status> …` | The segment's header from the file. |
+| Erase | `AF 12 00 00 3F` | `DF 12 00 01 <status> …` | Takes about 2 s for segment 1, 5 s for segment 2. The old firmware is gone from here on. |
+| Data | `AF 13 <n> <len> <data…> <csum>` | `DF 13 <n> 01 <status> …` | 56-byte chunks, the last one shorter. `n` counts chunks modulo 256, from 0 in each segment. |
+| Commit | `AF 14 00 00 3D` | `DF 14 00 01 <status> …` | |
+| Start | `AF 15 00 01 A0 9B` | `DF 15 00 01 <status> …` | After both segments. The device restarts. The meaning of the status is unknown, see below. |
+
+Status `00` means OK for all steps but the last.
+
+The final status does not tell whether the update worked: the same device answered `90` to
+ALIENTEK's updater and `45` to ours, for the same file and the same packets, and worked after both.
+
+After our update the device restarted and answered over BLE, but its status packets were all zeros
+(mode, setpoint and temperature too) until it was turned off and on. Seen once; the cause is unknown.
 
 ### ATK file format
 
-The `.atk` file uses ALIENTEK's proprietary format. The file layout:
-
-```
-[0..13]             Main header (13 bytes)
-[13..X]             Obfuscated/redundant block (NOT sent to device)
-[X..X+13]           Segment-1 header (13 bytes) — COPY of main header with correct size
-[X+13..X+13+S1]    Segment-1 firmware data (S1 bytes)
-[Y..Y+13]          Segment-2 header (13 bytes)
-[Y+13..Y+13+S2]    Segment-2 firmware data (S2 bytes)
-```
-
-**Header format** (13 bytes each):
+The file is a plain sequence of segments, each a 13-byte header followed by its data, with nothing
+in between or after:
 
 | Offset | Size | Meaning |
 |--------|------|---------|
-| 0..5 | 5 | Magic/device ID (e.g. `07 03 14 01 a0`) |
-| 4 | 1 | Segment counter (`0xa0` = seg1, `0xa1` = seg2) |
-| 5..9 | 4 | Data size (little-endian u32) following this header |
-| 9..13 | 4 | Build date or flags |
+| 0 | 4 | Hardware ID, the same as in the query reply: device type `07 03`, hardware version ×10 (`14` = 2.0), `01` |
+| 4 | 1 | Segment: `A0` = first, `A1` = second |
+| 5 | 1 | Chunk size, 56 |
+| 6 | 4 | Data size, little-endian u32 |
+| 10 | 3 | Build date: year − 2000, month, day |
 
-**Parsing algorithm**:
-1. Read `main_hdr = atk[0..13]`.
-2. Search for `main_hdr[0..5]` starting after offset 0 → this is the seg-1 header position.
-3. Read seg-1 data size from `seg1_hdr[5..9]` as LE u32. Seg-1 data follows immediately.
-4. Search for `main_hdr[0..4] + (main_hdr[4]+1)` after seg-1 data → seg-2 header.
-5. Read seg-2 data size from `seg2_hdr[5..9]` as LE u32.
-6. Verify byte for AF15 = `main_hdr[4]` (e.g. `0xa0`).
+The 1.7 file holds **two complete images** (`A0 A1 A0 A1`) with the same hardware ID. ALIENTEK's
+updater sent the second one to an HW 2.0 device in our capture, and we do the same. What the first
+is for is unknown.
 
-**Important**: The main header at offset 0 contains an **incorrect** size field. Do NOT use
-it for data offsets. Always locate segment headers by pattern matching.
+The data is obfuscated and is sent as it is; the bootloader decodes it. Segment 1 goes to
+`0x08001000` and segment 2 to `0x08020000`.
 
-### Response format
+The file has **no checksum**.
 
-| Response | Meaning |
-|----------|---------|
-| `DF 10 00 <len> <data…>` | Device info (serial number as ASCII) |
-| `DF 11 00 01 00 …` | Header accepted |
-| `DF 12 00 01 00 …` | Erase complete |
-| `DF 13 <addr> 01 00 …` | Data chunk acknowledged |
-| `DF 14 00 01 00 …` | Commit complete |
-| `DF 15 00 01 <status> …` | Verify response. `0x90` = verified OK. Other values may appear but device still reboots successfully. |
+### Checks before erasing
+
+`Firmware::parse` and `Flasher::flash` refuse, before anything is erased:
+
+- a file that is empty, cut off, or not made of whole `A0`/`A1` pairs of the same hardware ID and date;
+- a segment larger than its flash area;
+- an image that does not begin with a valid Cortex-M vector table (stack in RAM, start address inside
+  the image);
+- a hardware ID that differs from the connected device's;
+- a device that does not answer the query as in DFU mode.
+
+They cannot detect changed bytes further inside the data, or a two-image file cut off exactly
+after its first image.
 
 ### CLI usage
 
 ```bash
-# Put device in DFU mode first
-./el15 --no-gui --flash firmware/atk_el15_v1.7.atk
+# Check a file, and the device if it is connected in DFU mode. Writes nothing.
+el15 --flash-check firmware/atk_el15_v1.7.atk
 
-# Verbose output (shows all packets)
-./el15 --no-gui --flash firmware/atk_el15_v1.7.atk --verbose-flash
+# Update: shows the file and the device, then asks
+el15 --flash firmware/atk_el15_v1.7.atk
 
-# Interactive HID probe shell
-./el15 --no-gui --dfu-probe
+# Interactive HID probe shell. Sends what you type, unchecked.
+el15 --dfu-probe
 ```
 
 ## Firmware analysis

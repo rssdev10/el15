@@ -109,7 +109,7 @@
   "flash.title": "Actualización de firmware",
   "flash.no_file": "No se seleccionó archivo",
   "flash.progress": "Subiendo…",
-  "flash.done": "Actualización completada.",
+  "flash.done": "Se escribió todo. Apague y encienda el dispositivo y compruebe que arranca y muestra mediciones.",
   "flash.error": "Error",
   "flash.step_header": "Pasos de actualización:",
   "flash.step_1": "1. Conecte el EL15 al PC mediante Type-C. Una batería baja puede impedir el inicio.",
@@ -125,5 +125,14 @@
   "flash.help_no_dfu": "La actualización está deshabilitada hasta que se detecte un dispositivo DFU.",
   "flash.help_no_file_no_dfu": "Seleccione un archivo de firmware y conecte el dispositivo en modo DFU.",
   "flash.confirm_title": "Confirmar actualización de firmware",
-  "flash.confirm_msg": "La actualización puede interrumpir el dispositivo. Asegúrese de que esté en modo DFU y no desconecte USB/alimentación durante el proceso."
+  "flash.confirm_msg": "La actualización puede interrumpir el dispositivo. Asegúrese de que esté en modo DFU y no desconecte USB/alimentación durante el proceso.",
+  "flash.dfu_no_answer": "USB conectado, pero no está en modo DFU",
+  "flash.file_ok": "Archivo correcto",
+  "flash.file_bad": "No se puede usar este archivo",
+  "flash.erasing": "Borrando…",
+  "flash.starting": "Iniciando…",
+  "flash.stop_warning": "El firmware anterior ya está borrado. Si se detiene ahora, el dispositivo quedará sin firmware. Pulse Detener otra vez para detener de todos modos.",
+  "flash.confirm_firmware": "Firmware:",
+  "flash.confirm_device": "Dispositivo:",
+  "flash.confirm_image": "Imagen a escribir:"
 }

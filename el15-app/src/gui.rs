@@ -35,6 +35,8 @@ use alientek_el15::{
     CMD_GET_CAP_CURRENT, CMD_LOAD_OFF, CMD_LOAD_ON, INTER_COMMAND_GAP,
 };
 
+use alientek_el15::firmware::{Firmware, FlashEvent};
+use crate::flash::UsbState;
 use el15_scpi::{ScpiServer, ScpiServerConfig, SharedState as ScpiSharedState};
 
 use crate::cli::Cli;
@@ -136,9 +138,10 @@ pub enum Message {
     OpenFlashPage,
     CloseFlashPage,
     SelectFirmwareFile,
-    StartFlash(PathBuf),
-    FlashProgress(f32),
-    FlashDone(Result<(), String>),
+    StartFlash,
+    FlashEvent(FlashEvent),
+    /// The final status byte, see `Flasher::flash`.
+    FlashDone(Result<Option<u8>, String>),
     StopFlash,
     Export,
     ExportDone(Result<PathBuf, String>),
@@ -180,7 +183,7 @@ pub enum Message {
     ScpiServerStart,
     // ---- DFU / Firmware ----
     DfuPollTick,
-    DfuPollResult(bool),
+    DfuPollResult(UsbState),
     ConfirmFlash,
     CancelFlashConfirm,
     // ---- BT watchdog / auto-reconnect ----
@@ -246,8 +249,13 @@ pub struct AppState {
 
     // ---- flash / DFU page ----
     show_flash_page: bool,
-    flash_firmware_path: Option<PathBuf>,
+    /// The selected file's name, and its content or why it is refused.
+    flash_file: Option<(String, Result<Arc<Firmware>, String>)>,
+    flash_event: Option<FlashEvent>,
     flash_progress: f32,
+    flash_done: bool,
+    /// Stop was pressed once after erasing had begun; the next press stops.
+    flash_stop_armed: bool,
     flash_error: Option<String>,
     flash_cancel_flag: Option<Arc<AtomicBool>>,
 
@@ -257,10 +265,10 @@ pub struct AppState {
     pause_poll_ticks: u8,
 
     // ---- DFU detection (flash page) ----
-    dfu_detected: bool,
+    usb_state: UsbState,
 
     // ---- Pending firmware flash confirmation ----
-    flash_confirm_path: Option<PathBuf>,
+    flash_confirm: bool,
 
     // ---- Settings editable inputs ----
     scpi_port_input: String,
@@ -337,13 +345,16 @@ impl AppState {
             graph_start_time: None,
             cells_combo_state: combo_box::State::new((1u8..=20).map(|n| n.to_string()).collect()),
             show_flash_page: false,
-            flash_firmware_path: None,
+            flash_file: None,
+            flash_event: None,
             flash_progress: 0.0,
+            flash_done: false,
+            flash_stop_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
             pause_poll_ticks: 0,
-            dfu_detected: false,
-            flash_confirm_path: None,
+            usb_state: UsbState::NotConnected,
+            flash_confirm: false,
             scpi_port_input: settings.scpi.port.to_string(),
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
@@ -1001,8 +1012,10 @@ impl AppState {
                 self.show_settings = false;
                 self.show_flash_page = true;
                 self.flash_error = None;
+                self.flash_event = None;
                 self.flash_progress = 0.0;
-                self.dfu_detected = false;
+                self.flash_done = false;
+                self.usb_state = UsbState::NotConnected;
                 return check_dfu_task();
             }
             Message::CloseFlashPage => {
@@ -1013,65 +1026,86 @@ impl AppState {
             }
             Message::SelectFirmwareFile => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Firmware", &["atk", "bin", "dfu"])
+                    .add_filter("Firmware", &["atk"])
                     .set_title("Choose EL15 firmware image")
                     .pick_file()
                 {
-                    self.flash_firmware_path = Some(path);
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let firmware = crate::flash::load(&path).map(Arc::new).map_err(|e| format!("{e:#}"));
+                    self.flash_file = Some((name, firmware));
                     self.flash_error = None;
+                    self.flash_event = None;
+                    self.flash_progress = 0.0;
+                    self.flash_done = false;
                 }
             }
-            Message::StartFlash(path) => {
-                // Store path and show confirmation dialog before flashing
-                self.flash_confirm_path = Some(path);
+            Message::StartFlash => {
+                // Ask before flashing.
+                self.flash_confirm = self.firmware_for_device().is_ok();
             }
             Message::ConfirmFlash => {
-                let Some(path) = self.flash_confirm_path.take() else { return Task::none(); };
-                info!("flash firmware {}", path.display());
+                self.flash_confirm = false;
+                // The device may have changed while the question was open.
+                let Ok((firmware, _)) = self.firmware_for_device() else { return Task::none(); };
+                info!("flash firmware {}", crate::flash::describe(&firmware));
                 self.flashing = true;
+                self.flash_event = None;
                 self.flash_progress = 0.0;
+                self.flash_done = false;
+                self.flash_stop_armed = false;
                 self.flash_error = None;
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.flash_cancel_flag = Some(Arc::clone(&cancel));
 
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-                let tx_done = tx.clone();
                 tokio::spawn(async move {
+                    let tx_done = tx.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::hid_flash::hid_flash_with_progress(&path, false, |progress| {
-                            let _ = tx.send(Message::FlashProgress(progress));
-                            !cancel.load(Ordering::Relaxed)
-                        })
+                        crate::flash::flash(
+                            &firmware,
+                            false,
+                            || cancel.load(Ordering::Relaxed),
+                            |event| { let _ = tx.send(Message::FlashEvent(event)); },
+                        )
                     }).await;
-                    let done = match result {
-                        Ok(Ok(())) => Message::FlashDone(Ok(())),
-                        Ok(Err(e)) => Message::FlashDone(Err(e.to_string())),
-                        Err(e)     => Message::FlashDone(Err(e.to_string())),
-                    };
-                    let _ = tx_done.send(done);
+                    let _ = tx_done.send(Message::FlashDone(match result {
+                        Ok(r) => r.map_err(|e| format!("{e:#}")),
+                        Err(e) => Err(e.to_string()),
+                    }));
                 });
                 return Task::stream(
                     UnboundedReceiverStream::new(rx)
                 );
             }
             Message::CancelFlashConfirm => {
-                self.flash_confirm_path = None;
+                self.flash_confirm = false;
             }
-            Message::FlashProgress(p) => {
-                self.flash_progress = p;
+            Message::FlashEvent(event) => {
+                self.flash_event = Some(event);
+                match event {
+                    FlashEvent::Writing { done, total, .. } => {
+                        self.flash_progress = done as f32 / total as f32;
+                    }
+                    FlashEvent::Starting => self.flash_progress = 1.0,
+                    _ => {}
+                }
             }
             Message::StopFlash => {
-                if let Some(flag) = &self.flash_cancel_flag {
+                // From the first event on the old firmware is gone.
+                if self.flash_event.is_some() && !self.flash_stop_armed {
+                    self.flash_stop_armed = true;
+                } else if let Some(flag) = &self.flash_cancel_flag {
                     flag.store(true, Ordering::Relaxed);
                 }
             }
             Message::FlashDone(res) => {
                 self.flashing = false;
                 self.flash_cancel_flag = None;
+                self.flash_stop_armed = false;
                 match res {
-                    Ok(()) => {
-                        info!("flash complete");
-                        self.flash_progress = 1.0;
+                    Ok(status) => {
+                        info!("flash complete, final status {status:?}");
+                        self.flash_done = true;
                     }
                     Err(e) => {
                         warn!("flash failed: {e}");
@@ -1168,8 +1202,8 @@ impl AppState {
             Message::DfuPollTick => {
                 return check_dfu_task();
             }
-            Message::DfuPollResult(detected) => {
-                self.dfu_detected = detected;
+            Message::DfuPollResult(state) => {
+                self.usb_state = state;
             }
             Message::ToggleLogging => {
                 self.settings.logging_paused = !self.settings.logging_paused;
@@ -1463,7 +1497,7 @@ impl AppState {
     fn view(&self) -> Element<'_, Message> {
         if self.show_settings { return self.view_settings(); }
         if self.show_confirm { return self.view_confirm(); }
-        if self.flash_confirm_path.is_some() { return self.view_flash_confirm(); }
+        if self.flash_confirm { return self.view_flash_confirm(); }
         if self.show_flash_page { return self.view_flash_page(); }
 
         let st = self.last_status.clone().unwrap_or_default();
@@ -2204,6 +2238,17 @@ impl AppState {
         .into()
     }
 
+    /// The selected firmware and the image the connected device will get, or why it
+    /// cannot be updated.
+    fn firmware_for_device(&self) -> Result<(Arc<Firmware>, String), String> {
+        match (&self.flash_file, &self.usb_state) {
+            (Some((_, Ok(fw))), UsbState::Ready(id)) => crate::flash::describe_image(fw, id)
+                .map(|image| (fw.clone(), image))
+                .map_err(|e| e.to_string()),
+            _ => Err(String::new()),
+        }
+    }
+
     fn view_flash_page(&self) -> Element<'_, Message> {
         let instructions = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
@@ -2216,10 +2261,14 @@ impl AppState {
         );
 
         // DFU connection status
-        let (dfu_label, dfu_color) = if self.dfu_detected {
-            (t!("flash.dfu_ready").to_string(), COLOR_LOAD_ON)
-        } else {
-            (t!("flash.dfu_not_detected").to_string(), Color::from_rgb(0.85, 0.50, 0.10))
+        let amber = Color::from_rgb(0.85, 0.50, 0.10);
+        let (dfu_label, dfu_color) = match &self.usb_state {
+            UsbState::Ready(id) => (
+                format!("{} — {}, S/N {}", t!("flash.dfu_ready"), id.hardware, id.serial.as_deref().unwrap_or("?")),
+                COLOR_LOAD_ON,
+            ),
+            UsbState::NotInDfuMode(e) => (format!("{}\n{e}", t!("flash.dfu_no_answer")), amber),
+            UsbState::NotConnected => (t!("flash.dfu_not_detected").to_string(), amber),
         };
         let dfu_status = container(
             column![
@@ -2234,27 +2283,30 @@ impl AppState {
         .width(Length::Fill);
 
         // Firmware file display
-        let firmware_label = match &self.flash_firmware_path {
-            Some(p) => p.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("(unknown)")
-                .to_string(),
-            None => t!("flash.no_file").to_string(),
+        let red = Color::from_rgb(0.85, 0.2, 0.2);
+        let (firmware_label, firmware_info) = match &self.flash_file {
+            None => (t!("flash.no_file").to_string(), text("")),
+            Some((name, Ok(fw))) => {
+                (name.clone(), text(format!("{}: {}", t!("flash.file_ok"), crate::flash::describe(fw))).color(COLOR_LOAD_ON))
+            }
+            Some((name, Err(e))) => (name.clone(), text(format!("{}: {e}", t!("flash.file_bad"))).color(red)),
         };
+        let firmware_info = firmware_info.size(12);
 
         let select_btn = button(text(t!("btn.select_firmware")).size(13))
             .padding([6, 14])
-            .on_press(Message::SelectFirmwareFile);
+            .on_press_maybe((!self.flashing).then_some(Message::SelectFirmwareFile));
 
         // Determine whether Start Upgrade is enabled
-        let has_file = self.flash_firmware_path.is_some();
-        let can_start = has_file && self.dfu_detected && !self.flashing;
+        let has_file = matches!(&self.flash_file, Some((_, Ok(_))));
+        let dfu_ready = matches!(self.usb_state, UsbState::Ready(_));
+        let fits = self.firmware_for_device();
+        let can_start = fits.is_ok() && !self.flashing;
 
         let start_btn = {
             let b = button(text(t!("btn.start_flash")).size(13)).padding([6, 14]);
             if can_start {
-                let path = self.flash_firmware_path.clone().unwrap();
-                b.on_press(Message::StartFlash(path))
+                b.on_press(Message::StartFlash)
             } else {
                 b
             }
@@ -2280,11 +2332,11 @@ impl AppState {
 
         // Helper text explaining why Start Upgrade is disabled
         let helper_text: Element<'_, Message> = if !self.flashing && !can_start {
-            let msg = match (has_file, self.dfu_detected) {
+            let msg = match (has_file, dfu_ready) {
                 (false, false) => t!("flash.help_no_file_no_dfu").to_string(),
                 (false, true)  => t!("flash.help_no_file").to_string(),
                 (true, false)  => t!("flash.help_no_dfu").to_string(),
-                (true, true)   => String::new(),
+                (true, true)   => fits.err().unwrap_or_default(),
             };
             if !msg.is_empty() {
                 text(msg).size(12).color(Color::from_rgb(0.75, 0.75, 0.40)).into()
@@ -2295,12 +2347,20 @@ impl AppState {
             Space::new().height(0.0).into()
         };
 
-        let status_text: Element<'_, Message> = if self.flashing {
-            text(format!("{} {:.0}%", t!("flash.progress"), self.flash_progress * 100.0)).size(13).into()
+        let progress = self.flash_progress;
+        let status_text: Element<'_, Message> = if self.flashing && self.flash_stop_armed {
+            text(t!("flash.stop_warning")).size(13).color(red).into()
+        } else if self.flashing {
+            let stage = match self.flash_event {
+                Some(FlashEvent::Erasing { .. }) => t!("flash.erasing"),
+                Some(FlashEvent::Starting | FlashEvent::Committing { .. }) => t!("flash.starting"),
+                _ => t!("flash.progress"),
+            };
+            text(format!("{stage} {:.0}%", progress * 100.0)).size(13).into()
         } else if let Some(err) = &self.flash_error {
-            text(format!("{}: {}", t!("flash.error"), err)).size(13).color(Color::from_rgb(0.85, 0.2, 0.2)).into()
-        } else if self.flash_progress >= 1.0 {
-            text(t!("flash.done").to_string()).size(13).color(COLOR_LOAD_ON).into()
+            text(format!("{}: {}", t!("flash.error"), err)).size(13).color(red).into()
+        } else if self.flash_done {
+            text(t!("flash.done")).size(13).color(COLOR_LOAD_ON).into()
         } else {
             Space::new().height(0.0).into()
         };
@@ -2317,6 +2377,7 @@ impl AppState {
                 dfu_status,
                 Space::new().height(12.0),
                 text(format!("{} {}", t!("flash.firmware_file"), firmware_label)).size(13),
+                firmware_info,
                 Space::new().height(6.0),
                 select_btn,
                 Space::new().height(12.0),
@@ -2328,7 +2389,7 @@ impl AppState {
                 Space::new().height(6.0),
                 helper_text,
                 Space::new().height(12.0),
-                container(progress_bar(0.0..=1.0, self.flash_progress))
+                container(progress_bar(0.0..=1.0, progress))
                     .height(20)
                     .width(Length::Fill),
                 Space::new().height(6.0),
@@ -2551,9 +2612,21 @@ impl AppState {
     }
 
     fn view_flash_confirm(&self) -> Element<'_, Message> {
+        let details = match (self.firmware_for_device(), &self.usb_state) {
+            (Ok((fw, image)), UsbState::Ready(id)) => format!(
+                "{} {}\n{} {}, S/N {}\n{} {image}",
+                t!("flash.confirm_firmware"), crate::flash::describe(&fw),
+                t!("flash.confirm_device"), id.hardware, id.serial.as_deref().unwrap_or("?"),
+                t!("flash.confirm_image"),
+            ),
+            (Err(e), _) => e,
+            _ => String::new(),
+        };
         container(
             column![
                 text(format!("⚠ {}", t!("flash.confirm_title"))).size(18),
+                Space::new().height(12.0),
+                text(details).size(13),
                 Space::new().height(12.0),
                 container(text(t!("flash.confirm_msg")).size(13))
                     .padding(12)
@@ -2567,7 +2640,7 @@ impl AppState {
                     Space::new().width(16.0),
                     button(text(t!("btn.continue").to_string()))
                         .padding([8, 20])
-                        .on_press(Message::ConfirmFlash),
+                        .on_press_maybe(self.firmware_for_device().is_ok().then_some(Message::ConfirmFlash)),
                 ],
             ]
             .spacing(4)
@@ -2581,26 +2654,13 @@ impl AppState {
 
 // ---- DFU poll helper ----------------------------------------------------
 
-/// Check whether the EL15 HID device (VID:0x2e3c PID:0x5745) is reachable via
-/// USB.  The EL15 uses the same VID/PID in both normal and DFU mode, so this
-/// is a reliable proxy for "device connected via USB cable and ready for
-/// flashing".
+/// Look for the EL15 on USB and ask whether it is in DFU mode.
 fn check_dfu_task() -> Task<Message> {
     Task::perform(
         async {
-            tokio::task::spawn_blocking(|| {
-                hidapi::HidApi::new()
-                    .ok()
-                    .map(|api| {
-                        api.device_list().any(|d| {
-                            d.vendor_id() == crate::hid_flash::EL15_VID
-                                && d.product_id() == crate::hid_flash::EL15_PID
-                        })
-                    })
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false)
+            tokio::task::spawn_blocking(crate::flash::usb_state)
+                .await
+                .unwrap_or(UsbState::NotConnected)
         },
         Message::DfuPollResult,
     )
@@ -2918,6 +2978,8 @@ mod tests {
         let retention_str = settings.graph.history_retention_s.to_string();
         AppState {
             args: Cli {
+                flash_check: None,
+                yes: false,
                 no_gui: false,
                 verbose: 0,
                 verbose_ble: false,
@@ -2958,13 +3020,16 @@ mod tests {
                 (1u8..=20).map(|n| n.to_string()).collect(),
             ),
             show_flash_page: false,
-            flash_firmware_path: None,
+            flash_file: None,
+            flash_event: None,
             flash_progress: 0.0,
+            flash_done: false,
+            flash_stop_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
             pause_poll_ticks: 0,
-            dfu_detected: false,
-            flash_confirm_path: None,
+            usb_state: UsbState::NotConnected,
+            flash_confirm: false,
             scpi_port_input: "5555".to_string(),
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
@@ -3000,6 +3065,88 @@ mod tests {
         let _ = state.update(Message::OpenFlashPage);
         assert!(state.show_flash_page);
         assert!(!state.show_settings);
+    }
+
+    /// A minimal valid firmware file for HW 2.0.
+    fn firmware() -> Arc<Firmware> {
+        let mut program = vec![0u8; 100];
+        program[..4].copy_from_slice(&0x2000_1000u32.to_le_bytes());
+        program[4..8].copy_from_slice(&0x0800_1041u32.to_le_bytes());
+        let file: Vec<u8> = [0xA0, 0xA1]
+            .into_iter()
+            .flat_map(|kind| {
+                let header = [0x07, 0x03, 0x14, 0x01, kind, 56, 100, 0, 0, 0, 26, 1, 2];
+                [&header[..], &program].concat()
+            })
+            .collect();
+        Arc::new(Firmware::parse(&file).unwrap())
+    }
+
+    /// A device in DFU mode that answers with this hardware version.
+    fn dfu_device(hw: u8) -> UsbState {
+        struct Reply(u8);
+        impl alientek_el15::firmware::Transport for Reply {
+            fn write(&mut self, _: &[u8; 64]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, _: Duration) -> std::io::Result<Option<[u8; 64]>> {
+                let mut r = [0; 64];
+                r[..8].copy_from_slice(&[0xDF, 0x10, 0, 4, 0x07, 0x03, self.0, 0x01]);
+                r[8] = alientek_el15::checksum(&r[..8]);
+                Ok(Some(r))
+            }
+        }
+        UsbState::Ready(alientek_el15::firmware::Flasher::new(Reply(hw)).identify().unwrap())
+    }
+
+    #[test]
+    fn an_update_needs_a_valid_file_and_a_matching_device() {
+        let mut state = test_state();
+        state.usb_state = dfu_device(0x14);
+        assert!(state.firmware_for_device().is_err(), "no file");
+        state.flash_file = Some(("bad.atk".into(), Err("damaged".into())));
+        assert!(state.firmware_for_device().is_err(), "bad file");
+
+        state.flash_file = Some(("ok.atk".into(), Ok(firmware())));
+        assert_eq!(state.firmware_for_device().unwrap().1, "1/1, 200 bytes");
+        let _ = state.update(Message::StartFlash);
+        assert!(state.flash_confirm);
+
+        // Swapped for another device while the question is open.
+        for usb in [dfu_device(0x1E), UsbState::NotConnected, UsbState::NotInDfuMode(String::new())] {
+            state.flash_confirm = true;
+            state.usb_state = usb;
+            let _ = state.update(Message::ConfirmFlash);
+            assert!(!state.flashing && !state.flash_confirm);
+        }
+    }
+
+    #[test]
+    fn stopping_after_erasing_takes_two_presses() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut state = test_state();
+        state.flashing = true;
+        state.flash_cancel_flag = Some(flag.clone());
+        let _ = state.update(Message::FlashEvent(FlashEvent::Erasing { segment: 1 }));
+        let _ = state.update(Message::StopFlash);
+        assert!(state.flash_stop_armed && !flag.load(Ordering::Relaxed));
+        let _ = state.update(Message::StopFlash);
+        assert!(flag.load(Ordering::Relaxed));
+
+        // Nothing erased yet: once is enough.
+        flag.store(false, Ordering::Relaxed);
+        state.flash_event = None;
+        state.flash_stop_armed = false;
+        let _ = state.update(Message::StopFlash);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_update_without_a_final_reply_is_not_an_error() {
+        let mut state = test_state();
+        state.flashing = true;
+        let _ = state.update(Message::FlashDone(Ok(None)));
+        assert!(!state.flashing && state.flash_error.is_none() && state.flash_done);
     }
 
     #[test]

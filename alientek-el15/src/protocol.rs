@@ -27,6 +27,9 @@ pub const CMD_INIT: [u8; 6] = [0xAF, 0xFF, 0xFF, 0x00, 0x00, 0x53];
 /// Device info request — device responds with its stored name.
 pub const CMD_INFO: [u8; 6] = [0xAF, 0x07, 0x03, 0x07, 0x00, 0x40];
 
+/// Ask for the hardware and firmware version; see [`parse_firmware_version`].
+pub const CMD_GET_VERSION: [u8; 6] = [0xAF, 0x07, 0x03, 0x02, 0x00, 0x45];
+
 /// Switch the load on.
 pub const CMD_LOAD_ON: [u8; 7]  = [0xAF, 0x07, 0x03, 0x09, 0x01, 0x04, 0x39];
 /// Switch the load off.
@@ -499,7 +502,7 @@ pub fn parse_cap_current(data: &[u8]) -> Option<f32> {
     Some(f32::from_le_bytes([data[5], data[6], data[7], data[8]]))
 }
 
-/// Hardware and firmware version, from the reply to [`CMD_INIT`].
+/// Hardware and firmware version, from the reply to [`CMD_GET_VERSION`].
 ///
 /// Displays as `HW:2.0 SW:1.7`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -521,29 +524,22 @@ impl fmt::Display for FirmwareVersion {
     }
 }
 
-/// Parse the firmware version from the Init response notification.
+/// Parse the reply to [`CMD_GET_VERSION`]: `DF 07 03 02 03 00 <sw> <hw> <checksum>`.
 ///
-/// Packet: `DF FF FF <status> <hw_ver> <b1> <b2> <sw_ver>` (8 bytes).
+/// Both versions are ten times their value: `0x11` = 17 is firmware 1.7, `0x14` = 20 is
+/// hardware 2.0.
 ///
-/// Version encoding:
-/// - `hw_ver` (`data[4]`) — reverse-nibble BCD: major = low nibble, minor = high nibble.
-///   e.g. `0x02` → major=2, minor=0 → "2.0"
-/// - `sw_ver` (`data[7]`) — normal BCD: major = high nibble, minor = low nibble.
-///   e.g. `0x17` → major=1, minor=7 → "1.7"
-///   (This byte also satisfies the packet checksum invariant: sum of all 8 bytes ≡ 0 mod 256.)
-///
-/// Returns `None` if this is not that response or its checksum is wrong.
+/// Returns `None` if this is not that reply or its checksum is wrong.
 pub fn parse_firmware_version(data: &[u8]) -> Option<FirmwareVersion> {
-    if data.len() != 8 || data[..3] != [0xDF, 0xFF, 0xFF] || !checksum_ok(data) {
+    if data.len() != 9 || data[..6] != [0xDF, 0x07, 0x03, 0x02, 0x03, 0x00] || !checksum_ok(data) {
         return None;
     }
-    let hw_byte = data[4];
-    let sw_byte = data[7];
+    let (sw, hw) = (data[6], data[7]);
     Some(FirmwareVersion {
-        hw_major: hw_byte & 0x0F,
-        hw_minor: (hw_byte >> 4) & 0x0F,
-        sw_major: (sw_byte >> 4) & 0x0F,
-        sw_minor: sw_byte & 0x0F,
+        hw_major: hw / 10,
+        hw_minor: hw % 10,
+        sw_major: sw / 10,
+        sw_minor: sw % 10,
     })
 }
 
@@ -783,28 +779,26 @@ mod tests {
 
     #[test]
     fn parse_firmware_version_real_device() {
-        // Real init response observed in HCI log: DF FF FF 00 02 07 03 17
-        // HW data[4]=0x02: low nibble=2 (major), high nibble=0 (minor) → HW 2.0
-        // SW data[7]=0x17: high nibble=1 (major), low nibble=7 (minor) → SW 1.7
-        let pkt = [0xDF, 0xFF, 0xFF, 0x00, 0x02, 0x07, 0x03, 0x17];
+        // Read from the device (HW 2.0 / SW 1.7).
+        let pkt = [0xDF, 0x07, 0x03, 0x02, 0x03, 0x00, 0x11, 0x14, 0xED];
         let v = parse_firmware_version(&pkt).expect("should parse");
-        assert_eq!(
-            v,
-            FirmwareVersion { hw_major: 2, hw_minor: 0, sw_major: 1, sw_minor: 7 }
-        );
+        assert_eq!(v, FirmwareVersion { hw_major: 2, hw_minor: 0, sw_major: 1, sw_minor: 7 });
         assert_eq!(v.to_string(), "HW:2.0 SW:1.7");
+        assert!(checksum_ok(&CMD_GET_VERSION));
     }
 
     #[test]
     fn parse_firmware_version_rejects_short() {
-        assert_eq!(parse_firmware_version(&[0xDF, 0xFF, 0xFF]), None);
+        assert_eq!(parse_firmware_version(&[0xDF, 0x07, 0x03, 0x02]), None);
     }
 
     #[test]
     fn parse_firmware_version_rejects_wrong_header_or_checksum() {
-        let status_pkt = [0xDF, 0x07, 0x03, 0x08, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(parse_firmware_version(&status_pkt), None);
-        let corrupted = [0xDF, 0xFF, 0xFF, 0x00, 0x02, 0x07, 0x03, 0x18];
+        // The init reply: device type 07 03. Its length 02 and checksum 17 were once
+        // taken for "HW 2.0" and "SW 1.7".
+        let init = [0xDF, 0xFF, 0xFF, 0x00, 0x02, 0x07, 0x03, 0x17];
+        assert_eq!(parse_firmware_version(&init), None);
+        let corrupted = [0xDF, 0x07, 0x03, 0x02, 0x03, 0x00, 0x12, 0x14, 0xED];
         assert_eq!(parse_firmware_version(&corrupted), None);
     }
 

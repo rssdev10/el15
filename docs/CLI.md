@@ -14,7 +14,10 @@ CLI-only OPTIONS:
       --scan                   BLE scan and print results
       --device <NAME_OR_ID>    Connect to this BLE device (id or name)
       --list-usb               Enumerate USB devices and highlight EL15
-      --flash <FIRMWARE.atk>   Flash firmware via USB HID DFU and exit
+      --flash <FIRMWARE.atk>   Update the firmware over USB: check the file and the device, ask, write
+      --yes                    Do not ask before --flash
+      --flash-check <FIRMWARE.atk>  Check a firmware file, and the device if connected; writes nothing
+      --dfu-probe              Interactive USB shell for a device in DFU mode; sends packets unchecked
       --verbose-flash          Show all DFU packet exchanges during flash
 
   -h, --help            Print help
@@ -39,12 +42,23 @@ el15 --no-gui --device 78:DB:2F:11:22:33
 # USB inventory
 el15 --list-usb
 
+# Check a firmware file without writing anything
+el15 --flash-check ./firmware/atk_el15_v1.7.atk
+
 # Flash firmware (device must be in DFU mode)
 el15 --flash ./firmware/atk_el15_v1.7.atk
 
 # Flash with verbose packet logging
 el15 --flash ./firmware/atk_el15_v1.7.atk --verbose-flash
 ```
+
+## Firmware update
+
+`--flash` refuses a damaged file or one for other hardware before anything is erased. Ctrl-C stops
+at once until erasing begins; after that the old firmware is gone, so it takes a second Ctrl-C.
+If an update is interrupted, enter DFU mode again and repeat it.
+
+After the update, turn the device off and on and check that it shows readings.
 
 ## SCPI logging line format
 

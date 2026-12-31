@@ -134,5 +134,13 @@
   "flash.stop_warning": "The old firmware is already erased. Stopping now leaves the device without firmware. Press Stop again to stop anyway.",
   "flash.confirm_firmware": "Firmware:",
   "flash.confirm_device": "Device:",
-  "flash.confirm_image": "Image to write:"
+  "flash.confirm_image": "Image to write:",
+  "mode.menu": "Device menu",
+  "mode.list": "Advanced: LIST",
+  "mode.scan": "Advanced: SCAN",
+  "mode.dynamic_test": "Power: Dynamic Test",
+  "mode.auto_test": "Power: Auto Test",
+  "mode.auto_test_report": "Power: Auto Test report",
+  "mode.front_panel_hint": "Controlled on the device. It does not send the test's parameters and progress over Bluetooth.",
+  "mode.menu_hint": "No mode is open. Choose one here or on the device."
 }

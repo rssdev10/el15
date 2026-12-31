@@ -430,7 +430,7 @@ impl AppState {
     /// Take over the mode and setpoint the device reports.
     fn adopt_device_mode(&mut self, mode: ModeKind, st: &Status) {
         self.settings.last_mode = mode;
-        if setpoint_frame(mode, st.setpoint).is_some() {
+        if st.setpoint_in_packet && setpoint_frame(mode, st.setpoint).is_some() {
             store_setpoint(&mut self.settings, mode, st.setpoint);
         }
         self.setpoint_input = format_setpoint(mode, &self.settings.defaults);
@@ -440,7 +440,11 @@ impl AppState {
     /// Returns the setpoint frame to send when the device has just confirmed a mode.
     fn sync_mode(&mut self, st: &Status) -> ModeSync {
         let device_mode = st.mode().and_then(ModeKind::from_proto);
-        if std::mem::take(&mut self.sync_after_connect) && !st.load_on {
+        // Leave a test that is open on the device alone, also before it is started.
+        if std::mem::take(&mut self.sync_after_connect)
+            && !st.load_on
+            && !st.mode().is_some_and(Mode::is_unreachable)
+        {
             return ModeSync::Switch(self.settings.last_mode);
         }
         if st.load_on {
@@ -875,7 +879,7 @@ impl AppState {
                         self.trim_samples(now);
                         // Reuse the previous sample's mode allocation — the name
                         // only changes on an actual mode switch.
-                        let mode_name = st.mode().map_or("?", Mode::as_str);
+                        let mode_name = if st.in_menu { "MENU" } else { st.mode().map_or("?", Mode::as_str) };
                         let mode = match self.samples.back() {
                             Some(prev) if *prev.mode == *mode_name => Arc::clone(&prev.mode),
                             _ => Arc::from(mode_name),
@@ -1540,7 +1544,7 @@ impl AppState {
                 Space::new().width(12.0),
                 text(format!("{}: {}/5", t!("label.fan"), st.fan_speed)).size(13),
                 Space::new().width(12.0),
-                text(format!("{}: {}", t!("label.mode"), st.mode().map_or("---", Mode::as_str))).size(13),
+                text(format!("{}: {}", t!("label.mode"), mode_label(&st))).size(13),
                 Space::new().width(12.0),
                 text(format!("{}: {}", t!("label.dev_versions"), self.firmware_version.as_deref().unwrap_or("---"))).size(13),
                 Space::new().width(Length::Fill),
@@ -1565,7 +1569,14 @@ impl AppState {
 
         // 2) measurement area: left V/I/P + right info cells + battery params
         let right_panel = self.right_panel(&st);
-        let battery_params_panel = self.battery_params_panel();
+        // The device shows its menu or a test that only its front panel controls, so the
+        // selected mode and its parameters do not apply.
+        let on_front_panel = front_panel_screen(&st).is_some();
+        let battery_params_panel = if on_front_panel {
+            Space::new().height(0.0).into()
+        } else {
+            self.battery_params_panel()
+        };
         let measurement = row![
             column![
                 colored_block(&format!("{} (V)", t!("label.voltage")), &format!("{:.4}", st.voltage), "V", COLOR_VOLTAGE),
@@ -1589,14 +1600,15 @@ impl AppState {
         // 3) mode/output row
         let mode_enabled = connected && !st.load_on && self.bt_healthy
             && self.pending_mode_switch.is_none();
+        let active = (!on_front_panel).then_some(self.settings.last_mode);
         let mode_buttons = row![
-            mode_btn_tip("CC",  t!("tip.cc").to_string(),  ModeKind::CC,  self.settings.last_mode, mode_enabled),
-            mode_btn_tip("CV",  t!("tip.cv").to_string(),  ModeKind::CV,  self.settings.last_mode, mode_enabled),
-            mode_btn_tip("CR",  t!("tip.cr").to_string(),  ModeKind::CR,  self.settings.last_mode, mode_enabled),
-            mode_btn_tip("CP",  t!("tip.cp").to_string(),  ModeKind::CP,  self.settings.last_mode, mode_enabled),
+            mode_btn_tip("CC",  t!("tip.cc").to_string(),  ModeKind::CC,  active, mode_enabled),
+            mode_btn_tip("CV",  t!("tip.cv").to_string(),  ModeKind::CV,  active, mode_enabled),
+            mode_btn_tip("CR",  t!("tip.cr").to_string(),  ModeKind::CR,  active, mode_enabled),
+            mode_btn_tip("CP",  t!("tip.cp").to_string(),  ModeKind::CP,  active, mode_enabled),
             Space::new().width(20.0),
-            mode_btn_tip("CAP", t!("tip.cap").to_string(), ModeKind::CAP, self.settings.last_mode, mode_enabled),
-            mode_btn_tip("DCR", t!("tip.dcr").to_string(), ModeKind::DCR, self.settings.last_mode, mode_enabled),
+            mode_btn_tip("CAP", t!("tip.cap").to_string(), ModeKind::CAP, active, mode_enabled),
+            mode_btn_tip("DCR", t!("tip.dcr").to_string(), ModeKind::DCR, active, mode_enabled),
         ]
         .spacing(4);
 
@@ -1604,7 +1616,7 @@ impl AppState {
             let on = st.load_on;
             let label = if on { t!("btn.disable_load").to_string() } else { t!("btn.enable_load").to_string() };
             let color = if on { COLOR_LOAD_ON } else { Color::from_rgb(0.85, 0.55, 0.10) };
-            let setpoint_ok = on || self.load_parameter_valid();
+            let setpoint_ok = on || (!on_front_panel && self.load_parameter_valid());
             let mut b = button(
                     row![
                         text(label).size(14).color(Color::WHITE),
@@ -1915,11 +1927,33 @@ impl AppState {
         let lbl_energy = t!("label.energy").to_string();
         let lbl_resistance = t!("label.resistance").to_string();
 
+        if let Some(screen) = front_panel_screen(st) {
+            let hint = if st.in_menu { t!("mode.menu_hint") } else { t!("mode.front_panel_hint") };
+            let note = container(
+                column![text(screen).size(16), text(hint.to_string()).size(12)].spacing(4),
+            )
+            .padding(8)
+            .style(container::bordered_box)
+            .width(Length::Fill);
+            return column![
+                info_card(&lbl_runtime, "---"),
+                info_card(&lbl_temperature, "---"),
+                note,
+            ]
+            .spacing(6)
+            .into();
+        }
+
         let runtime_card = info_card(&lbl_runtime, &runtime);
 
         match self.settings.last_mode {
             ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
-                let temp_card = info_card(&lbl_temperature, &format!("{:.2} °C", st.temperature));
+                let temperature = if st.setpoint_in_packet {
+                    format!("{:.2} °C", st.temperature)
+                } else {
+                    "---".to_string()
+                };
+                let temp_card = info_card(&lbl_temperature, &temperature);
                 let setpoint_cell = self.setpoint_editor();
                 column![runtime_card, temp_card, setpoint_cell].spacing(6).into()
             }
@@ -2694,6 +2728,26 @@ fn colored_block<'a>(label: &str, value: &str, unit: &str, color: Color) -> Elem
     .into()
 }
 
+/// The name of the device's open screen, if it is one that only its front panel controls:
+/// the menu, LIST, SCAN, or a power test.
+fn front_panel_screen(st: &Status) -> Option<String> {
+    let name = match st.mode() {
+        None if st.in_menu => t!("mode.menu"),
+        Some(Mode::List) => t!("mode.list"),
+        Some(Mode::Scan) => t!("mode.scan"),
+        Some(Mode::DynamicTest) => t!("mode.dynamic_test"),
+        Some(Mode::AutoTest) => t!("mode.auto_test"),
+        Some(Mode::AutoTestReport) => t!("mode.auto_test_report"),
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
+fn mode_label(st: &Status) -> String {
+    front_panel_screen(st)
+        .unwrap_or_else(|| st.mode().map_or("---", Mode::as_str).to_string())
+}
+
 fn info_card<'a>(label: &str, value: &str) -> Element<'a, Message> {
     container(
         column![
@@ -2748,10 +2802,10 @@ fn mode_btn_tip<'a>(
     label: &'static str,
     tip: String,
     mk: ModeKind,
-    current: ModeKind,
+    current: Option<ModeKind>,
     enabled: bool,
 ) -> Element<'a, Message> {
-    let active = mk == current;
+    let active = Some(mk) == current;
     let mut b = button(text(label))
         .padding([6, 16])
         .style(move |theme: &Theme, status| {
@@ -3429,7 +3483,8 @@ mod tests {
     }
 
     fn status(mode: Mode, setpoint: f32, load_on: bool) -> Status {
-        Status { mode_byte: mode as u8, setpoint, load_on, ..Default::default() }
+        let setpoint_in_packet = mode.setpoint_range().is_some();
+        Status { mode_byte: mode as u8, setpoint, load_on, setpoint_in_packet, ..Default::default() }
     }
 
     /// Connected, with the GUI set to 100 Ω in CR.
@@ -3513,8 +3568,45 @@ mod tests {
         assert!(!state.device_in_mode(ModeKind::CC));
         // A mode the GUI cannot select, e.g. a running Advanced test.
         state.pending_mode_switch = None;
-        state.last_status = Some(status(Mode::ADV, 1.0, true));
+        state.last_status = Some(status(Mode::List, 1.0, true));
         assert!(!state.device_in_mode(ModeKind::CC));
+    }
+
+    #[test]
+    fn a_front_panel_test_is_named_and_left_alone_on_connect() {
+        for mode in [Mode::List, Mode::Scan, Mode::DynamicTest, Mode::AutoTest, Mode::AutoTestReport] {
+            for load_on in [false, true] {
+                let mut state = just_connected();
+                let st = status(mode, 0.0, load_on);
+                assert_eq!(state.sync_mode(&st), ModeSync::Done, "{mode}");
+                assert_eq!(state.settings.last_mode, ModeKind::CR);
+                assert!(front_panel_screen(&st).is_some());
+            }
+        }
+        for mode in [Mode::CC, Mode::CP, Mode::CAP, Mode::DCR] {
+            assert_eq!(front_panel_screen(&status(mode, 0.0, false)), None);
+        }
+        assert_eq!(mode_label(&Status::default()), "---", "not connected");
+    }
+
+    #[test]
+    fn opening_the_devices_menu_keeps_mode_and_setpoint() {
+        let mut state = just_connected();
+        state.sync_after_connect = false;
+        state.settings.defaults.cc_amps = 1.5;
+        let menu = Status { in_menu: true, ..Default::default() };
+        assert!(front_panel_screen(&menu).is_some());
+        assert_eq!(state.sync_mode(&menu), ModeSync::Done);
+        assert_eq!(state.settings.last_mode, ModeKind::CR);
+        assert_eq!(state.settings.defaults.cc_amps, 1.5);
+        state.last_status = Some(menu);
+        assert!(!state.device_in_mode(ModeKind::CC));
+
+        // A warning names the mode, but carries no setpoint either.
+        let trip = Status { setpoint_in_packet: false, ..status(Mode::CC, 0.0, false) };
+        assert_eq!(state.sync_mode(&trip), ModeSync::Done);
+        assert_eq!(state.settings.last_mode, ModeKind::CC);
+        assert_eq!(state.settings.defaults.cc_amps, 1.5);
     }
 
     #[test]

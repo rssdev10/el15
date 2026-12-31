@@ -44,7 +44,7 @@
 - Load state (ON/OFF badge, color-coded green/gray)
 - Bluetooth connection status badge
 - Fan speed (0–5)
-- Current mode name (translated label `label.mode`)
+- Current mode name (translated label `label.mode`), e.g. `CC`, `Advanced: LIST`, `Device menu`
 - Firmware version: shown as `HW:X.Y SW:X.Y` after device connects; `---` when disconnected (label `label.dev_versions`)
 - OK/ERR/warning indicator (right-aligned)
 
@@ -53,6 +53,12 @@ Left side — three large measurement cards with colored borders:
 - **Voltage** (green): `X.XXXX V`
 - **Current** (red): `X.XXXXX A`
 - **Power** (purple): `X.XXXXX W`
+
+When the device shows its menu or a test that only its front panel controls (LIST, SCAN, Dynamic Test,
+Auto Test and its report), the right side shows `---` for run time and temperature and a note with the
+test's name, because the device does not send the test's parameters or progress. No mode button is
+highlighted, the setpoint and battery panels are hidden, and the load can be switched off but not on.
+Connecting to a device with such a test open does not change its mode.
 
 Right side — three stacked info cells (mode-dependent):
 

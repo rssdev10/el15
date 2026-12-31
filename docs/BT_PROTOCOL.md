@@ -213,17 +213,22 @@ The payload is a set of bits, and every command sets all of them †:
 | --------- | ---- | -------------------------------- |
 | CC        | 0x01 | Constant current                 |
 | CAP       | 0x02 | Capacity test (Ah/Wh)            |
-| DT        | 0x03 | Power dynamic                    |
-| ADV       | 0x04 | Advanced (read-only via app)     |
+| DynamicTest | 0x03 | Power > Dynamic Test           |
+| List      | 0x04 | Advanced > LIST                  |
 | CV        | 0x09 | Constant voltage                 |
 | DCR       | 0x0A | DC internal resistance           |
-| POWER     | 0x0B | Power mode                       |
-| AdvScan   | 0x0C | Advanced scan                    |
-| PowerRpt  | 0x0D | Power report                     |
+| AutoTest  | 0x0B | Power > Auto Test                |
+| Scan      | 0x0C | Advanced > SCAN                  |
+| AutoTestReport | 0x0D | Result page of the Auto Test |
 | CR        | 0x11 | Constant resistance              |
 | CP        | 0x19 | Constant power                   |
 
 Only CC, CV, CR, CP, CAP and DCR can be selected; the other modes are only reported. †
+
+The low three bits are the open screen (1 = basic, 2 = CAP/DCR, 3 = power tests, 4 = Advanced,
+5 = report), bits 3–4 the choice within it. **0 in the low three bits is the device's menu**: no mode
+is open, and bits 3–4 are left over (`00`, `08`, …). Recorded on HW:2.0 / SW:1.7 while going through
+all screens.
 
 A mode change is refused while the load is on. Measured on HW:2.0 / SW:1.7 in CC at 0.1 A: a request
 for CR was answered with `DF 07 03 03 01 01 12` and the device stayed in CC.
@@ -265,6 +270,11 @@ overwrites the stored CC current, and in DCR the stored CV voltage. †
 | CC/CV/CR/CP | runtime (s)  | temperature (°C)  | setpoint (mode unit)|
 | CAP     | runtime (s)      | energy (Wh×1000)  | capacity (Ah×1000) |
 | DCR     | I1 current (A)   | I2 current (A)    | resistance (mΩ)   |
+| all others, the menu, and during a warning | 0 | 0 | 0 |
+
+So for LIST, SCAN and the power tests the device tells which one is open, plus voltage, current, load,
+lock and fan. It does **not** send their parameters, step, remaining cycles, run time or temperature.
+Recorded with the load off and on; the firmware writes these zeros on purpose. †
 
 ### Warning codes (byte6 high nibble when bit1+bit2 of byte5 are set)
 
@@ -469,7 +479,8 @@ The final status does not tell whether the update worked: the same device answer
 ALIENTEK's updater and `45` to ours, for the same file and the same packets, and worked after both.
 
 After our update the device restarted and answered over BLE, but its status packets were all zeros
-(mode, setpoint and temperature too) until it was turned off and on. Seen once; the cause is unknown.
+until it was turned off and on. It sends the same packet when its menu is open, so it was probably
+showing the menu.
 
 ### ATK file format
 

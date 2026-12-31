@@ -205,13 +205,15 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
                         format!(" DCR: I1={:.1}mA I2={:.1}mA R={:.1}mΩ", s.dcr_i1 * 1000.0, s.dcr_i2 * 1000.0, s.dcr_mohm)
                     } else if s.mode_byte == 0x02 {
                         format!(" CAP: {:.3}Ah {:.3}Wh", s.capacity_ah, s.energy_wh)
+                    } else if !s.setpoint_in_packet {
+                        String::new()
                     } else {
                         format!(" set={:.4}{}", s.setpoint, s.mode().map_or("", |m| m.setpoint_info().0))
                     };
                     println!(
                         "  << STATUS: V={:.4} I={:.4} P={:.4} mode={} load={} fan={} T={:.1}°C rt={}s{} warn=\"{}\"",
                         s.voltage, s.current, s.power,
-                        s.mode().map_or("?", Mode::as_str), s.load_on, s.fan_speed,
+                        if s.in_menu { "MENU" } else { s.mode().map_or("?", Mode::as_str) }, s.load_on, s.fan_speed,
                         s.temperature, s.runtime_s, extra,
                         s.warning.map(|w| w.to_string()).unwrap_or_default(),
                     );

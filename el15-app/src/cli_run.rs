@@ -1,10 +1,11 @@
 //! CLI / headless mode entry point.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use el15_bt::{
+use alientek_el15::{
     build_mode_cmd, build_set_setpoint_cmd, scan_devices, Device, DeviceEvent, Mode,
     CMD_LOAD_OFF, CMD_LOAD_ON, CMD_LOCK,
 };
@@ -195,24 +196,30 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
     }
     println!();
 
+    // Mode byte of the last status packet; `set` needs the mode for its limits.
+    let mode_byte = Arc::new(AtomicU8::new(0));
+    let mode_byte_bg = mode_byte.clone();
+
     // Print events in background
     let dev_bg = dev.clone();
     tokio::spawn(async move {
         while let Some(ev) = events.next().await {
             match ev {
                 DeviceEvent::Status(s) => {
+                    mode_byte_bg.store(s.mode_byte, Ordering::Relaxed);
                     let extra = if s.mode_byte == 0x0A {
-                        format!(" DCR: I1={:.1}mA I2={:.1}mA R={:.1}Ω", s.dcr_i1 * 1000.0, s.dcr_i2 * 1000.0, s.dcr_mohm)
+                        format!(" DCR: I1={:.1}mA I2={:.1}mA R={:.1}mΩ", s.dcr_i1 * 1000.0, s.dcr_i2 * 1000.0, s.dcr_mohm)
                     } else if s.mode_byte == 0x02 {
                         format!(" CAP: {:.3}Ah {:.3}Wh", s.capacity_ah, s.energy_wh)
                     } else {
-                        format!(" set={:.4}{}", s.setpoint, s.setpoint_unit)
+                        format!(" set={:.4}{}", s.setpoint, s.mode().map_or("", |m| m.setpoint_info().0))
                     };
                     println!(
                         "  << STATUS: V={:.4} I={:.4} P={:.4} mode={} load={} fan={} T={:.1}°C rt={}s{} warn=\"{}\"",
                         s.voltage, s.current, s.power,
-                        s.mode_name, s.load_on, s.fan_speed,
-                        s.temperature, s.runtime_s, extra, s.warning,
+                        s.mode().map_or("?", Mode::as_str), s.load_on, s.fan_speed,
+                        s.temperature, s.runtime_s, extra,
+                        s.warning.map(|w| w.to_string()).unwrap_or_default(),
                     );
                 }
                 DeviceEvent::RawNotification(data) => {
@@ -242,7 +249,7 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
     println!("  mode <MODE>    - CC|CV|CR|CP|CAP|DCR");
     println!("  set <VALUE>    - set setpoint (float)");
     println!("  raw <HEX>      - send raw hex bytes (e.g. af070308003f)");
-    println!("  lock           - send lock command");
+    println!("  lock           - lock the buttons (also switches the load off)");
     println!("  info           - print characteristics info");
     println!("  quit / exit    - disconnect and exit");
     println!();
@@ -309,20 +316,30 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
                 if let Some(m) = mode {
                     let cmd_bytes = build_mode_cmd(m);
                     match dev.send(&cmd_bytes).await {
-                        Ok(()) => println!("  >> MODE {:?} sent ({:02x?})", m, cmd_bytes),
+                        Ok(()) => {
+                            // Unknown until the next status packet: the device refuses
+                            // the change while the load is on.
+                            mode_byte.store(0, Ordering::Relaxed);
+                            println!("  >> MODE {:?} sent ({:02x?})", m, cmd_bytes);
+                            let _ = dev.poll().await;
+                        }
                         Err(e) => println!("  !! send failed: {e}"),
                     }
                 }
             }
             "set" | "s" => {
+                let Some(mode) = Mode::from_byte(mode_byte.load(Ordering::Relaxed)) else {
+                    println!("  !! mode not known yet: send `poll` first");
+                    continue;
+                };
                 match arg.parse::<f32>() {
-                    Ok(v) => {
-                        let cmd_bytes = build_set_setpoint_cmd(v);
-                        match dev.send(&cmd_bytes).await {
+                    Ok(v) => match build_set_setpoint_cmd(mode, v) {
+                        Ok(cmd_bytes) => match dev.send(&cmd_bytes).await {
                             Ok(()) => println!("  >> SETPOINT {v} sent ({:02x?})", cmd_bytes),
                             Err(e) => println!("  !! send failed: {e}"),
-                        }
-                    }
+                        },
+                        Err(e) => println!("  !! invalid setpoint: {e}"),
+                    },
                     Err(_) => println!("  !! invalid float: {arg}"),
                 }
             }
@@ -343,7 +360,7 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
                 println!("  Device: {}", info.display_label());
                 println!("  Address: {}", info.address);
                 println!("  ID: {}", info.id);
-                println!("  Service UUID: {}", el15_bt::EL15_SERVICE_UUID);
+                println!("  Service UUID: {}", alientek_el15::SERVICE_UUID);
                 println!("  Write char: {}", dev.write_char_uuid());
                 println!("  Notify char: {}", dev.notify_char_uuid());
             }

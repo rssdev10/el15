@@ -29,9 +29,9 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, info, warn};
 
-use el15_bt::{
+use alientek_el15::{
     build_mode_cmd, build_set_cap_current_cmd, build_set_setpoint_cmd, scan_devices,
-    scan_for_device, Device, DeviceEvent, DeviceInfo, EL15Status, Mode, CAP_CURRENT_MAX_A,
+    scan_for_device, Device, DeviceEvent, DeviceInfo, Mode, Status, CAP_CURRENT_MAX_A,
     CMD_GET_CAP_CURRENT, CMD_LOAD_OFF, CMD_LOAD_ON, INTER_COMMAND_GAP,
 };
 
@@ -217,7 +217,7 @@ pub struct AppState {
     selected_device: Option<DeviceChoice>,
     device: Option<Arc<Device>>,
     connecting: bool,
-    last_status: Option<EL15Status>,
+    last_status: Option<Status>,
     samples: VecDeque<Sample>,
 
     setpoint_input: String,
@@ -275,6 +275,8 @@ pub struct AppState {
     /// disabled.  Cleared when a status packet confirms the new mode, or
     /// after a 10-second timeout.
     pending_mode_switch: Option<(ModeKind, std::time::Instant)>,
+    /// Connected, but no status packet has told us the device's state yet.
+    sync_after_connect: bool,
 
     // ---- BT watchdog / connection health ----
     /// Timestamp of the last received status packet. None until first packet or after disconnect.
@@ -346,6 +348,7 @@ impl AppState {
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
             pending_mode_switch: None,
+            sync_after_connect: false,
             last_data_time: None,
             handshake_sent_at: None,
             bt_healthy: false,
@@ -384,6 +387,141 @@ impl AppState {
 
     fn title(&self) -> String {
         format!("{} v{}", t!("app.title"), env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Whether the last status packet reported `mode`.
+    ///
+    /// The device applies a setpoint to whatever mode it is in, and refuses a mode
+    /// change while the load is on, so nothing meant for `mode` may go out before this.
+    fn device_in_mode(&self, mode: ModeKind) -> bool {
+        self.pending_mode_switch.is_none()
+            && self.last_status.as_ref().and_then(Status::mode) == Some(mode.to_proto())
+    }
+
+    /// Ask the device to change to `mode`. Its setpoint follows once a status packet
+    /// confirms the mode (see `sync_mode`).
+    fn begin_mode_switch(&mut self, mode: ModeKind) -> Task<Message> {
+        self.settings.last_mode = mode;
+        self.setpoint_input = format_setpoint(mode, &self.settings.defaults);
+        let _ = settings::save(&self.settings);
+        let Some(dev) = self.device.clone() else { return Task::none() };
+        self.pending_mode_switch = Some((mode, std::time::Instant::now()));
+        let mut frames = vec![build_mode_cmd(mode.to_proto())];
+        // CAP's discharge current never appears in the status packet, so it must be
+        // requested explicitly to be shown.
+        if mode == ModeKind::CAP {
+            frames.push(CMD_GET_CAP_CURRENT.to_vec());
+        }
+        self.pause_poll_ticks = self.pause_ticks_for(frames.len());
+        send_frames(dev, frames)
+    }
+
+    /// Take over the mode and setpoint the device reports.
+    fn adopt_device_mode(&mut self, mode: ModeKind, st: &Status) {
+        self.settings.last_mode = mode;
+        if setpoint_frame(mode, st.setpoint).is_some() {
+            store_setpoint(&mut self.settings, mode, st.setpoint);
+        }
+        self.setpoint_input = format_setpoint(mode, &self.settings.defaults);
+    }
+
+    /// Bring the selected mode and the device's mode together after a status packet.
+    /// Returns the setpoint frame to send when the device has just confirmed a mode.
+    fn sync_mode(&mut self, st: &Status) -> ModeSync {
+        let device_mode = st.mode().and_then(ModeKind::from_proto);
+        if std::mem::take(&mut self.sync_after_connect) && !st.load_on {
+            return ModeSync::Switch(self.settings.last_mode);
+        }
+        if st.load_on {
+            // The device keeps its mode while the load is on, so a pending switch was
+            // refused, and its setpoint must not be replaced behind the user's back.
+            let pending = self.pending_mode_switch.take();
+            if let Some((target, _)) = pending.filter(|(t, _)| Some(*t) != device_mode) {
+                warn!("mode switch to {target:?} refused: the load is on");
+            }
+            if let Some(mode) = device_mode {
+                if pending.is_some() || mode != self.settings.last_mode || self.last_status.is_none() {
+                    self.adopt_device_mode(mode, st);
+                }
+            }
+            return ModeSync::Done;
+        }
+        match (self.pending_mode_switch, device_mode) {
+            (Some((target, _)), Some(mode)) if mode == target => {
+                info!("mode switch to {target:?} confirmed by device");
+                self.pending_mode_switch = None;
+                stored_setpoint(&self.settings, mode)
+                    .and_then(|v| setpoint_frame(mode, v))
+                    .map_or(ModeSync::Done, ModeSync::Send)
+            }
+            // Still the old mode: the switch is on its way.
+            (Some(_), _) => ModeSync::Done,
+            // Changed on the front panel or by a SCPI client.
+            (None, Some(mode)) if mode != self.settings.last_mode => {
+                self.adopt_device_mode(mode, st);
+                ModeSync::Done
+            }
+            _ => ModeSync::Done,
+        }
+    }
+
+    /// Store and send the setpoint in the input field, unless it is invalid or the
+    /// device is in another mode.
+    fn apply_setpoint(&mut self) -> Task<Message> {
+        let mode = self.settings.last_mode;
+        let Ok(value) = self.setpoint_input.parse::<f32>() else { return Task::none() };
+        if !is_setpoint_valid(&self.setpoint_input, mode) {
+            return Task::none();
+        }
+        if self.device.is_some() && !self.device_in_mode(mode) {
+            warn!("setpoint not sent: the device is not in mode {mode:?}");
+            self.last_command_ok = false;
+            return Task::none();
+        }
+        info!("apply setpoint {value} for mode {mode:?}");
+        store_setpoint(&mut self.settings, mode, value);
+        let _ = settings::save(&self.settings);
+        match (self.device.clone(), setpoint_frame(mode, value)) {
+            (Some(dev), Some(frame)) => send_frames(dev, vec![frame]),
+            _ => Task::none(),
+        }
+    }
+
+    /// Whether the parameter the load would start with is one the device accepts.
+    fn load_parameter_valid(&self) -> bool {
+        match self.settings.last_mode {
+            ModeKind::CAP => is_cap_current_valid(&self.settings.cap.current_input),
+            mode => is_setpoint_valid(&self.setpoint_input, mode),
+        }
+    }
+
+    /// The commands that switch the load on, or `None` when its parameter is invalid.
+    ///
+    /// Without the parameter the device would start with its previous one, so then
+    /// nothing at all may be sent.
+    fn load_on_frames(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mode = self.settings.last_mode;
+        // Re-send mode + parameter to ensure the device uses the user-selected mode
+        // (guards against a lost earlier mode command).
+        let mut frames = vec![build_mode_cmd(mode.to_proto())];
+        match mode {
+            // The setpoint may not have been applied yet, so take it from the text input.
+            ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
+                let sp = self.setpoint_input.parse::<f32>().ok()?;
+                frames.push(setpoint_frame(mode, sp)?);
+                store_setpoint(&mut self.settings, mode, sp);
+                let _ = settings::save(&self.settings);
+            }
+            // CAP has its own opcode; it ignores the ordinary setpoint command.
+            ModeKind::CAP => {
+                let amps = self.settings.cap.current_input.parse::<f32>().ok()?;
+                frames.push(cap_current_frame(amps)?);
+            }
+            // DCR takes its parameters from the front panel.
+            ModeKind::DCR => {}
+        }
+        frames.push(CMD_LOAD_ON.to_vec());
+        Some(frames)
     }
 
     /// How many poll ticks to skip while a burst of `frames` commands is sent.
@@ -475,18 +613,9 @@ impl AppState {
                         if secs >= bucket_start && secs < bucket_start + tick_ms {
                             if let Some(dev) = self.device.clone() {
                                 info!("retrying mode switch to {:?} (elapsed {}ms)", target, secs);
-                                let mut frames = vec![build_mode_cmd(target.to_proto())];
-                                if let Some(sp) = stored_setpoint(&self.settings, target) {
-                                    frames.push(build_set_setpoint_cmd(sp));
-                                }
+                                let frames = vec![build_mode_cmd(target.to_proto())];
                                 self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                                return Task::perform(
-                                    async move {
-                                        let _ = dev.send_sequence(&frames).await;
-                                        Message::Noop
-                                    },
-                                    |m| m,
-                                );
+                                return send_frames(dev, frames);
                             }
                         }
                     }
@@ -652,34 +781,27 @@ impl AppState {
                     let scpi_state = self.scpi_state.clone();
                     let d_scpi = d.clone();
                     tokio::spawn(async move { scpi_state.set_device(Some(d_scpi)).await; });
-                    // Pause the poll timer so the init/mode/setpoint writes below
-                    // don't race with concurrent POLL_PKT commands on the same BLE
-                    // characteristic.  SetMode uses the same mechanism for the same
-                    // reason.  4 BLE writes × ~100 ms ≤ 5 ticks × 200 ms = 1 s.
+                    // Pause the poll timer so it does not delay the init frames.
                     self.pause_poll_ticks = 5;
+                    // The first status packet decides what happens next: with the load
+                    // off our mode and setpoint are sent, with the load on the device's
+                    // are taken over and nothing is sent (see `sync_mode`).
+                    self.sync_after_connect = true;
+                    self.pending_mode_switch = None;
+                    self.last_status = None;
                     // Re-send init handshake now that the event-forwarding chain is
                     // fully established.  The first init inside the connect task may
                     // race with the subscription setup on some BLE stacks, causing
                     // the firmware-version notification to be lost.
-                    //
-                    // Also re-send mode + setpoint: the EL15 requires these to be
-                    // set on every (re-)connection before it will accept load on/off
-                    // commands.  Without this the load button appears to do nothing
-                    // after a reconnect until the user manually clicks a mode button.
-                    let mode = self.settings.last_mode.to_proto();
-                    let setpoint = stored_setpoint(&self.settings, self.settings.last_mode);
                     return Task::perform(
                         async move {
                             let _ = d.init_handshake().await;
                             // Give the device time to process the init sequence
-                            // before sending mode/setpoint.  After a power cycle
+                            // before asking for its state.  After a power cycle
                             // the firmware needs ~300-500 ms to become ready for
                             // application-level commands.
                             tokio::time::sleep(Duration::from_millis(500)).await;
-                            let _ = d.send(&build_mode_cmd(mode)).await;
-                            if let Some(sp) = setpoint {
-                                let _ = d.send(&build_set_setpoint_cmd(sp)).await;
-                            }
+                            let _ = d.poll().await;
                             Message::Noop
                         },
                         |m| m,
@@ -742,9 +864,10 @@ impl AppState {
                         self.trim_samples(now);
                         // Reuse the previous sample's mode allocation — the name
                         // only changes on an actual mode switch.
+                        let mode_name = st.mode().map_or("?", Mode::as_str);
                         let mode = match self.samples.back() {
-                            Some(prev) if *prev.mode == *st.mode_name => Arc::clone(&prev.mode),
-                            _ => Arc::from(st.mode_name.as_str()),
+                            Some(prev) if *prev.mode == *mode_name => Arc::clone(&prev.mode),
+                            _ => Arc::from(mode_name),
                         };
                         self.samples.push_back(Sample {
                             when: now,
@@ -759,31 +882,24 @@ impl AppState {
                         });
                         self.graph_cache.clear();
                     }
-                    // Reflect the device-reported mode into our cached selection.
-                    // When a mode-switch command is in-flight, only accept the
-                    // mode field if it matches the target (confirmation).  While
-                    // pending, stale/lagging mode reports are ignored to prevent
-                    // the UI from reverting prematurely.
-                    if let Some(device_mode) = ModeKind::from_proto(
-                        Mode::from_byte(st.mode_byte).unwrap_or(Mode::CC),
-                    ) {
-                        if let Some((target, _)) = self.pending_mode_switch {
-                            if device_mode == target {
-                                // Device confirmed the new mode.
-                                info!("mode switch to {:?} confirmed by device", target);
-                                self.pending_mode_switch = None;
-                                self.settings.last_mode = device_mode;
-                            }
-                            // else: stale packet with old mode — ignore
-                        } else if self.pause_poll_ticks == 0 {
-                            self.settings.last_mode = device_mode;
-                        }
+                    // While connecting, wait for `Connected`: it starts the sync, and the
+                    // saved mode must survive until then.
+                    let sync = if self.connecting { ModeSync::Done } else { self.sync_mode(&st) };
+                    self.last_command_ok = st.warning.is_none();
+                    // The SCPI server answers queries and confirms mode changes from this.
+                    if self.device.is_some() {
+                        let (scpi_state, status) = (self.scpi_state.clone(), st.clone());
+                        tokio::spawn(async move { scpi_state.update_status(status).await; });
                     }
-                    self.last_command_ok = st.warning.is_empty();
                     self.last_status = Some(st);
+                    match (sync, self.device.clone()) {
+                        (ModeSync::Switch(mode), _) => return self.begin_mode_switch(mode),
+                        (ModeSync::Send(frame), Some(dev)) => return send_frames(dev, vec![frame]),
+                        _ => {}
+                    }
                 }
                 DeviceEvent::FirmwareVersion(ver) => {
-                    self.firmware_version = Some(ver);
+                    self.firmware_version = Some(ver.to_string());
                 }
                 DeviceEvent::CapCurrent(amps) => {
                     debug!("device CAP discharge current: {amps} A");
@@ -815,42 +931,12 @@ impl AppState {
             },
             Message::SetMode(mk) => {
                 info!("user selected mode {:?}", mk);
-                self.settings.last_mode = mk;
-                self.setpoint_input = format_setpoint(mk, &self.settings.defaults);
-                let _ = settings::save(&self.settings);
-                if let Some(dev) = self.device.clone() {
-                    // Mark mode switch as pending — status packets will not
-                    // override last_mode until the device confirms or timeout.
-                    self.pending_mode_switch = Some((mk, std::time::Instant::now()));
-                    // Hold off the poll timer while this command is in-flight so
-                    // the mode command and the concurrent poll don't race on the
-                    // same BLE characteristic (concurrent writes are often dropped).
-                    self.pause_poll_ticks = 3;
-                    let mut frames = vec![build_mode_cmd(mk.to_proto())];
-                    // Also send the stored setpoint so device uses our value.
-                    if let Some(sp) = stored_setpoint(&self.settings, mk) {
-                        frames.push(build_set_setpoint_cmd(sp));
-                    }
-                    // CAP's discharge current never appears in the status
-                    // packet, so it must be requested explicitly to be shown.
-                    if mk == ModeKind::CAP {
-                        frames.push(CMD_GET_CAP_CURRENT.to_vec());
-                    }
-                    self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send_sequence(&frames).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
-                }
+                return self.begin_mode_switch(mk);
             }
             Message::SetpointChanged(v) => { self.setpoint_input = v; }
             Message::ApplySetpoint => {
-                let value: f32 = self.setpoint_input.parse().unwrap_or(0.0);
                 let mode = self.settings.last_mode;
-                let value = clamp_setpoint(mode, value);
+                let Ok(value) = self.setpoint_input.parse::<f32>() else { return Task::none() };
                 // Check for drastic change when load is ON
                 let load_on = self.last_status.as_ref().map(|s| s.load_on).unwrap_or(false);
                 if load_on {
@@ -866,63 +952,25 @@ impl AppState {
                         }
                     }
                 }
-                info!("apply setpoint {} for mode {:?}", value, mode);
-                store_setpoint(&mut self.settings, mode, value);
-                let _ = settings::save(&self.settings);
-                if let Some(dev) = self.device.clone() {
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send(&build_set_setpoint_cmd(value)).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
-                }
+                return self.apply_setpoint();
             }
             Message::ToggleLoad => {
                 let want_on = !self.last_status.as_ref().map(|s| s.load_on).unwrap_or(false);
                 info!("toggle load -> {}", if want_on {"ON"} else {"OFF"});
-                let bytes = if want_on { CMD_LOAD_ON } else { CMD_LOAD_OFF };
                 if let Some(dev) = self.device.clone() {
-                    let mode = self.settings.last_mode;
-                    let mut frames: Vec<Vec<u8>> = Vec::new();
-                    if want_on {
-                        // Re-send mode + parameter to ensure the device uses the
-                        // user-selected mode (guards against a lost earlier
-                        // mode command).
-                        frames.push(build_mode_cmd(mode.to_proto()));
-                        match mode {
-                            // CC/CV/CR/CP: the setpoint may not have been
-                            // applied yet, so take it from the text input.
-                            ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
-                                let sp = match self.setpoint_input.parse::<f32>() {
-                                    Ok(v) => {
-                                        let v = clamp_setpoint(mode, v);
-                                        store_setpoint(&mut self.settings, mode, v);
-                                        let _ = settings::save(&self.settings);
-                                        Some(v)
-                                    }
-                                    Err(_) => stored_setpoint(&self.settings, mode),
-                                };
-                                if let Some(sp) = sp {
-                                    frames.push(build_set_setpoint_cmd(sp));
-                                }
-                            }
-                            // CAP has its own opcode. Sending the ordinary
-                            // setpoint here used to push a stale value from
-                            // `setpoint_input` that the device silently ignores,
-                            // wasting a slot in the burst and costing the load
-                            // command its turn.
-                            ModeKind::CAP => {
-                                if let Ok(a) = self.settings.cap.current_input.parse::<f32>() {
-                                    frames.push(build_set_cap_current_cmd(a));
-                                }
-                            }
-                            // DCR takes its parameters from the front panel.
-                            ModeKind::DCR => {}
+                    let frames = if want_on {
+                        if !self.device_in_mode(self.settings.last_mode) {
+                            info!("load stays off: switching the device's mode first");
+                            return self.begin_mode_switch(self.settings.last_mode);
                         }
-                    }
-                    frames.push(bytes.to_vec());
+                        let Some(frames) = self.load_on_frames() else {
+                            warn!("load stays off: invalid parameter");
+                            return Task::none();
+                        };
+                        frames
+                    } else {
+                        vec![CMD_LOAD_OFF.to_vec()]
+                    };
                     // Pause polls so the burst doesn't race one on the same
                     // characteristic (same as SetMode).
                     self.pause_poll_ticks = self.pause_ticks_for(frames.len());
@@ -1235,15 +1283,16 @@ impl AppState {
                     return Task::none();
                 };
                 let amps = amps.clamp(0.0, CAP_CURRENT_MAX_A);
+                // NaN survives the clamp; the builder refuses it.
+                let Some(cap_frame) = cap_current_frame(amps) else {
+                    return Task::none();
+                };
                 self.settings.cap.current_input = format!("{amps:.3}");
                 let _ = settings::save(&self.settings);
                 if let Some(dev) = self.device.clone() {
                     // Write, then read straight back: the device quantises to
                     // milliamps, so the stored value is the truth.
-                    let frames = vec![
-                        build_set_cap_current_cmd(amps),
-                        CMD_GET_CAP_CURRENT.to_vec(),
-                    ];
+                    let frames = vec![cap_frame, CMD_GET_CAP_CURRENT.to_vec()];
                     self.pause_poll_ticks = self.pause_ticks_for(frames.len());
                     return Task::perform(
                         async move {
@@ -1291,6 +1340,10 @@ impl AppState {
             }
             Message::DcrStart => {
                 // DCR mode: ensure mode is set, then enable load to start test.
+                // In another mode Load ON would start a discharge instead of the test.
+                if !self.device_in_mode(ModeKind::DCR) {
+                    return self.begin_mode_switch(ModeKind::DCR);
+                }
                 if let Some(dev) = self.device.clone() {
                     // Paced: sent back-to-back, the load command is dropped and
                     // the test never starts until the button is pressed again.
@@ -1307,21 +1360,7 @@ impl AppState {
             }
             Message::ConfirmApply => {
                 self.show_confirm = false;
-                // Force-apply the pending setpoint
-                let value: f32 = self.setpoint_input.parse().unwrap_or(0.0);
-                let mode = self.settings.last_mode;
-                let value = clamp_setpoint(mode, value);
-                store_setpoint(&mut self.settings, mode, value);
-                let _ = settings::save(&self.settings);
-                if let Some(dev) = self.device.clone() {
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send(&build_set_setpoint_cmd(value)).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
-                }
+                return self.apply_setpoint();
             }
             Message::ConfirmCancel => {
                 self.show_confirm = false;
@@ -1467,12 +1506,16 @@ impl AppState {
                 Space::new().width(12.0),
                 text(format!("{}: {}/5", t!("label.fan"), st.fan_speed)).size(13),
                 Space::new().width(12.0),
-                text(format!("{}: {}", t!("label.mode"), if st.mode_name.is_empty() { "---".into() } else { st.mode_name.clone() })).size(13),
+                text(format!("{}: {}", t!("label.mode"), st.mode().map_or("---", Mode::as_str))).size(13),
                 Space::new().width(12.0),
                 text(format!("{}: {}", t!("label.dev_versions"), self.firmware_version.as_deref().unwrap_or("---"))).size(13),
                 Space::new().width(Length::Fill),
-                indicator(if st.warning.is_empty() && self.last_command_ok { "OK" } else if !st.warning.is_empty() { st.warning.as_str() } else { "ERR" },
-                    if st.warning.is_empty() && self.last_command_ok { COLOR_LOAD_ON } else { COLOR_CURRENT }),
+                indicator(&match st.warning {
+                        Some(w) => w.to_string(),
+                        None if self.last_command_ok => "OK".to_string(),
+                        None => "ERR".to_string(),
+                    },
+                    if st.warning.is_none() && self.last_command_ok { COLOR_LOAD_ON } else { COLOR_CURRENT }),
                 Space::new().width(12.0),
                 badge(
                     &load_label,
@@ -1527,7 +1570,7 @@ impl AppState {
             let on = st.load_on;
             let label = if on { t!("btn.disable_load").to_string() } else { t!("btn.enable_load").to_string() };
             let color = if on { COLOR_LOAD_ON } else { Color::from_rgb(0.85, 0.55, 0.10) };
-            let setpoint_ok = on || is_setpoint_valid(&self.setpoint_input, self.settings.last_mode);
+            let setpoint_ok = on || self.load_parameter_valid();
             let mut b = button(
                     row![
                         text(label).size(14).color(Color::WHITE),
@@ -1824,7 +1867,7 @@ impl AppState {
         .into()
     }
 
-    fn right_panel(&self, st: &EL15Status) -> Element<'_, Message> {
+    fn right_panel(&self, st: &Status) -> Element<'_, Message> {
         let runtime_secs = st.runtime_s;
         let runtime = format!(
             "{:02}:{:02}:{:02}",
@@ -1852,7 +1895,9 @@ impl AppState {
                 column![runtime_card, cap_card, energy_card].spacing(6).into()
             }
             ModeKind::DCR => {
-                let temp_card = info_card(&lbl_temperature, &format!("{:.2} °C", st.temperature));
+                // DCR packets carry the test currents where the temperature
+                // usually is; there is no reading to show.
+                let temp_card = info_card(&lbl_temperature, "---");
                 let dcr_card = info_card(&lbl_resistance, &format!("{:.1} mΩ", st.dcr_mohm));
                 column![runtime_card, temp_card, dcr_card].spacing(6).into()
             }
@@ -1931,12 +1976,7 @@ impl AppState {
                 // controls but were never transmitted anywhere.
 
                 // Line 1: discharge current — editable, and actually sent.
-                let current_valid = self
-                    .settings
-                    .cap
-                    .current_input
-                    .parse::<f32>()
-                    .is_ok_and(|a| (0.0..=CAP_CURRENT_MAX_A).contains(&a));
+                let current_valid = is_cap_current_valid(&self.settings.cap.current_input);
                 let mut set_current_btn =
                     button(text(t!("btn.set")).size(11)).padding([3, 8]);
                 if current_valid && self.device.is_some() {
@@ -2719,20 +2759,49 @@ fn store_setpoint(s: &mut Settings, mode: ModeKind, value: f32) {
     }
 }
 
-fn clamp_setpoint(mode: ModeKind, v: f32) -> f32 {
-    let (lo, hi) = setpoint_range(mode);
-    v.max(lo).min(hi)
+/// What to do after a status packet was compared with the selected mode.
+#[derive(Debug, PartialEq)]
+enum ModeSync {
+    Done,
+    /// Ask the device for this mode.
+    Switch(ModeKind),
+    /// The mode is confirmed: send its setpoint.
+    Send(Vec<u8>),
+}
+
+/// Send `frames` in the background, then poll so their effect shows up soon.
+fn send_frames(dev: Arc<Device>, frames: Vec<Vec<u8>>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let _ = dev.send_sequence(&frames).await;
+            let _ = dev.poll().await;
+            Message::Noop
+        },
+        |m| m,
+    )
+}
+
+/// The setpoint frame, or `None` (logged) for a value the device must not get.
+fn setpoint_frame(mode: ModeKind, value: f32) -> Option<Vec<u8>> {
+    build_set_setpoint_cmd(mode.to_proto(), value)
+        .map_err(|e| warn!("not sending setpoint: {e}"))
+        .ok()
+}
+
+/// The CAP discharge-current frame, or `None` (logged) for a value the device must not get.
+fn cap_current_frame(amps: f32) -> Option<Vec<u8>> {
+    build_set_cap_current_cmd(amps)
+        .map_err(|e| warn!("not sending CAP current: {e}"))
+        .ok()
 }
 
 /// Returns (min, max) allowed setpoint for the given mode.
 fn setpoint_range(mode: ModeKind) -> (f32, f32) {
-    match mode {
-        ModeKind::CC  => (0.0, 12.0),
-        ModeKind::CV  => (0.1, 60.0),
-        ModeKind::CR  => (0.1, 7500.0),
-        ModeKind::CP  => (0.0, 150.0),
-        ModeKind::CAP => (0.1, 60.0),
-        ModeKind::DCR => (20.0, 12000.0),
+    match mode.to_proto().setpoint_range() {
+        Some(range) => range,
+        // No BLE setpoint: the cutoff voltage (V) and the first test current (mA).
+        None if mode == ModeKind::CAP => (0.1, 60.0),
+        None => (20.0, 12000.0),
     }
 }
 
@@ -2745,6 +2814,11 @@ fn is_setpoint_valid(input: &str, mode: ModeKind) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Check if the CAP discharge current input is a value the device accepts.
+fn is_cap_current_valid(input: &str) -> bool {
+    input.parse::<f32>().is_ok_and(|a| (0.0..=CAP_CURRENT_MAX_A).contains(&a))
 }
 
 /// Get the stored setpoint for a mode. Returns None for CAP/DCR (device-managed).
@@ -2895,6 +2969,7 @@ mod tests {
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
             pending_mode_switch: None,
+            sync_after_connect: false,
             last_data_time: None,
             handshake_sent_at: None,
             bt_healthy: false,
@@ -3170,6 +3245,145 @@ mod tests {
     }
 
     #[test]
+    fn cap_load_stays_off_without_a_valid_current() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CAP;
+        for bad in ["", "abc", "99", "-1", "nan"] {
+            state.settings.cap.current_input = bad.to_string();
+            assert!(!state.load_parameter_valid(), "{bad:?}");
+            assert_eq!(state.load_on_frames(), None, "{bad:?}");
+        }
+        state.settings.cap.current_input = "2.5".to_string();
+        assert!(state.load_parameter_valid());
+        assert_eq!(
+            state.load_on_frames().unwrap(),
+            vec![
+                build_mode_cmd(Mode::CAP),
+                build_set_cap_current_cmd(2.5).unwrap(),
+                CMD_LOAD_ON.to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_on_never_goes_out_without_its_setpoint() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CC;
+        // Refused, not clamped: 100 may be left over from CR.
+        for bad in ["", "abc", "nan", "100", "-1"] {
+            state.setpoint_input = bad.to_string();
+            assert_eq!(state.load_on_frames(), None, "{bad:?}");
+        }
+        state.setpoint_input = "1.0".to_string();
+        assert_eq!(
+            state.load_on_frames().unwrap()[1],
+            build_set_setpoint_cmd(Mode::CC, 1.0).unwrap()
+        );
+    }
+
+    fn status(mode: Mode, setpoint: f32, load_on: bool) -> Status {
+        Status { mode_byte: mode as u8, setpoint, load_on, ..Default::default() }
+    }
+
+    /// Connected, with the GUI set to 100 Ω in CR.
+    fn just_connected() -> AppState {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CR;
+        state.settings.defaults.cr_ohms = 100.0;
+        state.sync_after_connect = true;
+        state
+    }
+
+    #[test]
+    fn connecting_to_a_running_device_sends_nothing() {
+        let mut state = just_connected();
+        assert_eq!(state.sync_mode(&status(Mode::CC, 1.0, true)), ModeSync::Done);
+        assert_eq!(state.settings.last_mode, ModeKind::CC);
+        assert_eq!(state.setpoint_input, "1.000");
+        // The user's CR setting survives.
+        assert_eq!(state.settings.defaults.cr_ohms, 100.0);
+
+        // Same mode, other value: the running setpoint stays too.
+        let mut state = just_connected();
+        assert_eq!(state.sync_mode(&status(Mode::CR, 20.0, true)), ModeSync::Done);
+        assert_eq!(state.setpoint_input, "20.0");
+    }
+
+    #[test]
+    fn a_status_while_connecting_keeps_the_saved_mode() {
+        let mut state = just_connected();
+        state.sync_after_connect = false;
+        state.connecting = true;
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, false))));
+        assert_eq!(state.settings.last_mode, ModeKind::CR);
+    }
+
+    #[test]
+    fn connecting_to_an_idle_device_sends_the_setpoint_after_the_mode() {
+        let mut state = just_connected();
+        let idle = status(Mode::CC, 1.0, false);
+        assert_eq!(state.sync_mode(&idle), ModeSync::Switch(ModeKind::CR));
+        state.pending_mode_switch = Some((ModeKind::CR, std::time::Instant::now()));
+        // Not confirmed yet: the 100 must not reach CC.
+        assert_eq!(state.sync_mode(&idle), ModeSync::Done);
+        assert_eq!(
+            state.sync_mode(&status(Mode::CR, 5.0, false)),
+            ModeSync::Send(build_set_setpoint_cmd(Mode::CR, 100.0).unwrap())
+        );
+        assert!(state.pending_mode_switch.is_none());
+    }
+
+    #[test]
+    fn a_mode_switch_ends_when_the_load_is_on() {
+        for (mode, setpoint, input) in [(Mode::CC, 1.0, "1.000"), (Mode::CR, 5.0, "5.0")] {
+            let mut state = just_connected();
+            state.sync_after_connect = false;
+            state.pending_mode_switch = Some((ModeKind::CR, std::time::Instant::now()));
+            assert_eq!(state.sync_mode(&status(mode, setpoint, true)), ModeSync::Done);
+            assert!(state.pending_mode_switch.is_none());
+            assert_eq!(state.setpoint_input, input);
+        }
+    }
+
+    #[test]
+    fn a_front_panel_mode_change_replaces_the_setpoint_input() {
+        let mut state = just_connected();
+        state.sync_after_connect = false;
+        state.setpoint_input = "100.0".to_string();
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.5, false))));
+        assert_eq!(state.settings.last_mode, ModeKind::CC);
+        assert_eq!(state.setpoint_input, "1.500");
+    }
+
+    #[test]
+    fn only_a_reported_mode_counts_as_the_devices_mode() {
+        let mut state = test_state();
+        assert!(!state.device_in_mode(ModeKind::CC));
+        state.last_status = Some(status(Mode::CC, 1.0, false));
+        assert!(state.device_in_mode(ModeKind::CC));
+        assert!(!state.device_in_mode(ModeKind::CR));
+        state.pending_mode_switch = Some((ModeKind::CC, std::time::Instant::now()));
+        assert!(!state.device_in_mode(ModeKind::CC));
+        // A mode the GUI cannot select, e.g. a running Advanced test.
+        state.pending_mode_switch = None;
+        state.last_status = Some(status(Mode::ADV, 1.0, true));
+        assert!(!state.device_in_mode(ModeKind::CC));
+    }
+
+    #[test]
+    fn applying_text_that_is_not_a_setpoint_changes_nothing() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CR;
+        state.settings.defaults.cr_ohms = 100.0;
+        for bad in ["abc", "", "0", "9999"] {
+            state.setpoint_input = bad.to_string();
+            let _ = state.update(Message::ApplySetpoint);
+            let _ = state.update(Message::ConfirmApply);
+            assert_eq!(state.settings.defaults.cr_ohms, 100.0, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn cap_current_apply_ignores_unparseable_input() {
         let mut state = test_state();
         state.settings.cap.current_input = "abc".to_string();
@@ -3236,9 +3450,9 @@ mod tests {
         assert!(stored_setpoint(&settings, ModeKind::DCR).is_none());
 
         // The CAP parameter frame must be the 0x05 opcode, not 0x04.
-        let cap_frame = build_set_cap_current_cmd(5.0);
+        let cap_frame = build_set_cap_current_cmd(5.0).unwrap();
         assert_eq!(cap_frame[3], 0x05);
-        let setpoint_frame = build_set_setpoint_cmd(5.0);
+        let setpoint_frame = build_set_setpoint_cmd(Mode::CC, 5.0).unwrap();
         assert_eq!(setpoint_frame[3], 0x04);
         assert_ne!(cap_frame, setpoint_frame);
     }
@@ -3279,11 +3493,21 @@ mod tests {
     }
 
     #[test]
-    fn clamp_setpoint_respects_ranges() {
-        assert_eq!(clamp_setpoint(ModeKind::CC, 15.0), 12.0);
-        assert_eq!(clamp_setpoint(ModeKind::CC, -1.0), 0.0);
-        assert_eq!(clamp_setpoint(ModeKind::CV, 0.05), 0.1);
-        assert_eq!(clamp_setpoint(ModeKind::CV, 100.0), 60.0);
+    fn setpoints_outside_the_range_are_refused() {
+        for (mode, input, valid) in [
+            (ModeKind::CC, "15.0", false),
+            (ModeKind::CC, "12.0", true),
+            (ModeKind::CC, "-1.0", false),
+            (ModeKind::CC, "0", true),
+            (ModeKind::CV, "0.05", false),
+            (ModeKind::CV, "0.1", true),
+            (ModeKind::CV, "100.0", false),
+            (ModeKind::CV, "60.0", true),
+        ] {
+            assert_eq!(is_setpoint_valid(input, mode), valid, "{mode:?} {input}");
+            let v = input.parse().unwrap();
+            assert_eq!(setpoint_frame(mode, v).is_some(), valid, "{mode:?} {input}");
+        }
     }
 
     #[test]
@@ -3297,10 +3521,8 @@ mod tests {
         state.pending_mode_switch = Some((ModeKind::CP, std::time::Instant::now()));
 
         // Incoming status packet still reports CC — should be ignored.
-        let mut st = EL15Status {
-            valid: true,
+        let mut st = Status {
             mode_byte: 0x01, // CC
-            mode_name: "CC".to_string(),
             ..Default::default()
         };
         let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(st.clone())));
@@ -3310,7 +3532,6 @@ mod tests {
 
         // Now device confirms CP mode.
         st.mode_byte = 0x19; // CP
-        st.mode_name = "CP".to_string();
         let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(st)));
         // Pending should be cleared.
         assert!(state.pending_mode_switch.is_none());

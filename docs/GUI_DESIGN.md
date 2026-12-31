@@ -60,7 +60,10 @@ Right side — three stacked info cells (mode-dependent):
 |------|--------|--------|--------|
 | CC/CV/CR/CP | Run Time | Temp (°C) | **Editable setpoint** |
 | CAP | Run Time | Capacity (Ah) | Energy (Wh) |
-│ DCR | Run Time | Temp (°C) | Resistance (mΩ) |
+| DCR | Run Time | Temp (°C), always "---" | Resistance (mΩ) |
+
+DCR status packets carry the two test currents where other modes carry the temperature, so
+there is no temperature reading in DCR; the card shows "---" rather than a false 0.00 °C.
 
 ### 3. Mode/Output Row
 - Mode buttons: CC, CV, CR, CP, (spacer), CAP, DCR
@@ -194,7 +197,9 @@ command exists that could transmit them. Those editors are commented out in `bat
 ### Setpoint Validation
 - Out-of-range values are highlighted with a red border around the setpoint block.
 - The "Set" button is disabled when the value is out of range.
-- The Load ON button is also disabled when the setpoint is invalid.
+- The Load ON button is also disabled when the setpoint is invalid; in CAP mode, when the discharge
+  current is. Load ON is never sent without its parameter, because the device would start with the
+  previous one. Load OFF is always available.
 - The valid range hint is shown in the setpoint label.
 
 ## Window Title
@@ -214,7 +219,8 @@ Responsive card-based layout. On wide windows (≥720px), cards are arranged in 
 1. **Application**
    - Theme (dropdown: Light/Dark)
    - Language (dropdown)
-   - Poll interval (dropdown: 50/100/200/500/1000/2000 ms; helper text below)
+   - Poll interval (dropdown: 50/100/200/500/1000/2000 ms; helper text below).
+     Commands are written at least 120 ms apart, so 50 and 100 ms give about 8 samples/s
    - Auto-connect to first EL15 (toggle)
    - History retention (text input + "Set"; seconds, clamped to 60–86400, default 86400 = 24 h;
      helper text below). Bounds the shared sample buffer used by both the graph and CSV export.
@@ -282,6 +288,19 @@ Only after "Continue" does flashing actually begin.
 ### Stop Button
 
 Enabled only while an upgrade is running.
+
+## Mode and Setpoint Safety
+
+The device refuses a mode change while the load is on, but applies the next setpoint to its current
+mode (100 meant as Ω would become 12 A). So:
+
+- **On connect** the first status packet decides. Load off: the saved mode is sent, then its setpoint.
+  Load on: the GUI takes over the device's mode and setpoint and sends nothing.
+- **A setpoint** is sent only while the device reports the selected mode; after a mode button, only
+  once the new mode is confirmed. An invalid value is refused, not clamped.
+- **Enable Load** and DCR **Start** switch the mode first if the device is in another one, and leave the
+  load off; press again once the mode is confirmed.
+- **A mode change on the front panel** or by SCPI also replaces the value in the setpoint field.
 
 ## Disconnection Detection
 - When a BLE poll command fails (device powered off), the app detects disconnection.

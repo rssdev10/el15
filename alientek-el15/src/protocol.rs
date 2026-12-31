@@ -104,13 +104,18 @@ fn checksum_ok(data: &[u8]) -> bool {
 pub enum Mode {
     CC        = 0x01,
     CAP       = 0x02,
-    DT        = 0x03,
-    ADV       = 0x04,
+    /// Power > Dynamic Test.
+    DynamicTest = 0x03,
+    /// Advanced > LIST.
+    List      = 0x04,
     CV        = 0x09,
     DCR       = 0x0A,
-    POWER     = 0x0B,
-    AdvScan   = 0x0C,
-    PowerRpt  = 0x0D,
+    /// Power > Auto Test.
+    AutoTest  = 0x0B,
+    /// Advanced > SCAN.
+    Scan      = 0x0C,
+    /// Result page of the Auto Test.
+    AutoTestReport = 0x0D,
     CR        = 0x11,
     CP        = 0x19,
 }
@@ -121,31 +126,31 @@ impl Mode {
         Some(match b {
             0x01 => Mode::CC,
             0x02 => Mode::CAP,
-            0x03 => Mode::DT,
-            0x04 => Mode::ADV,
+            0x03 => Mode::DynamicTest,
+            0x04 => Mode::List,
             0x09 => Mode::CV,
             0x0A => Mode::DCR,
-            0x0B => Mode::POWER,
-            0x0C => Mode::AdvScan,
-            0x0D => Mode::PowerRpt,
+            0x0B => Mode::AutoTest,
+            0x0C => Mode::Scan,
+            0x0D => Mode::AutoTestReport,
             0x11 => Mode::CR,
             0x19 => Mode::CP,
             _ => return None,
         })
     }
 
-    /// Short label, as on the device screen (`"CC"`, `"CAP"`, `"POW [DT]"`, …).
+    /// Short label (`"CC"`, `"CAP"`, `"LIST"`, …).
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::CC => "CC",
             Mode::CAP => "CAP",
-            Mode::DT => "POW [DT]",
-            Mode::ADV => "ADV [L]",
+            Mode::DynamicTest => "DYNAMIC",
+            Mode::List => "LIST",
             Mode::CV => "CV",
             Mode::DCR => "DCR",
-            Mode::POWER => "POW [A]",
-            Mode::AdvScan => "ADV [S]",
-            Mode::PowerRpt => "POW [RPT]",
+            Mode::AutoTest => "AUTO",
+            Mode::Scan => "SCAN",
+            Mode::AutoTestReport => "REPORT",
             Mode::CR => "CR",
             Mode::CP => "CP",
         }
@@ -185,11 +190,13 @@ impl Mode {
         matches!(self, Mode::CAP | Mode::DCR)
     }
 
-    /// Front-panel screens that cannot be selected over BLE.
+    /// Tests that are set up and started on the front panel and cannot be selected over BLE.
+    /// Their status packets carry only voltage, current, load, lock and fan, not their
+    /// parameters or progress.
     pub fn is_unreachable(self) -> bool {
         matches!(
             self,
-            Mode::ADV | Mode::POWER | Mode::DT | Mode::AdvScan | Mode::PowerRpt
+            Mode::List | Mode::AutoTest | Mode::DynamicTest | Mode::Scan | Mode::AutoTestReport
         )
     }
 }
@@ -249,7 +256,9 @@ impl fmt::Display for Warning {
 ///
 /// Which fields carry data depends on the mode: [`setpoint`](Self::setpoint) and
 /// [`temperature`](Self::temperature) in CC/CV/CR/CP, [`capacity_ah`](Self::capacity_ah)
-/// and [`energy_wh`](Self::energy_wh) in CAP, the `dcr_*` fields in DCR. The others are 0.
+/// and [`energy_wh`](Self::energy_wh) in CAP, the `dcr_*` fields in DCR. The others are 0,
+/// as are all of these while a protection warning is shown, in the device's menu, and in the
+/// modes for which [`Mode::is_unreachable`] is true.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Status {
@@ -280,6 +289,8 @@ pub struct Status {
 
     /// Mode byte; [`Status::mode`] decodes it.
     pub mode_byte: u8,
+    /// The device shows its menu: it is in no mode, and [`Status::mode`] is `None`.
+    pub in_menu: bool,
 
     /// Fan speed, 0 to [`FAN_SPEED_MAX`].
     pub fan_speed: u8,
@@ -287,17 +298,17 @@ pub struct Status {
     pub load_on: bool,
     /// The front panel is locked.
     pub lock_on: bool,
-    /// The device is ready (no protection trip).
+    /// A mode is open and there is no protection trip.
     pub ready: bool,
 
-    /// The packet carries a setpoint (CC/CV/CR/CP).
+    /// The packet carries a setpoint and a temperature (CC/CV/CR/CP).
     pub setpoint_in_packet: bool,
     /// Protection warning, if one is active.
     pub warning: Option<Warning>,
 }
 
 impl Status {
-    /// The decoded mode, or `None` for a mode byte no mode uses.
+    /// The decoded mode, or `None` in the menu and for a mode byte no mode uses.
     pub fn mode(&self) -> Option<Mode> {
         Mode::from_byte(self.mode_byte)
     }
@@ -355,35 +366,26 @@ pub fn parse_status_packet(data: &[u8]) -> Result<Status, ParseError> {
     } else {
         b5 & MODE_MASK
     };
-    let mode_byte = if Mode::from_byte(raw_mode).is_some() {
-        raw_mode
-    } else {
-        raw_mode | 0x01
-    };
-
-    s.mode_byte = mode_byte;
-    let mode = Mode::from_byte(mode_byte);
+    // A warning replaces the low bits, so bit 0 is lost for CC/CV/CR/CP.
+    s.mode_byte = if warn_flag { raw_mode | 0x01 } else { raw_mode };
+    // The low three bits are the open screen; 0 is the menu.
+    s.in_menu = !warn_flag && raw_mode & 0x07 == 0;
+    let mode = Mode::from_byte(s.mode_byte);
 
     if warn_flag {
         s.warning = Some(Warning::from_code(b6 >> 4));
-        s.ready = false;
-    } else {
-        s.ready = (raw_mode & 0x01) != 0
-            || matches!(
-                mode,
-                Some(Mode::CAP | Mode::DCR | Mode::ADV | Mode::POWER | Mode::DT | Mode::AdvScan | Mode::PowerRpt)
-            );
     }
+    s.ready = !warn_flag && mode.is_some();
 
     s.runtime_s = read_u32_le(&data[15..19]);
     s.power = s.voltage * s.current;
-    s.setpoint_in_packet = true;
 
     match mode {
+        // The rest of the packet is zeros while a warning is shown.
+        _ if warn_flag => s.runtime_s = 0,
         Some(Mode::CAP) => {
             s.energy_wh = read_f32_le(&data[19..23]) * 0.001;
             s.capacity_ah = read_f32_le(&data[23..27]) * 0.001;
-            s.setpoint_in_packet = false;
         }
         Some(Mode::DCR) => {
             s.dcr_i1 = read_f32_le(&data[15..19]);
@@ -392,16 +394,13 @@ pub fn parse_status_packet(data: &[u8]) -> Result<Status, ParseError> {
             s.runtime_s = 0;
             // Voltage/current/power from bytes 7–15 reflect the live
             // measurement during the DCR test.
-            s.setpoint_in_packet = false;
         }
-        Some(Mode::ADV | Mode::POWER | Mode::DT | Mode::PowerRpt) => {
-            s.runtime_s = 0;
-            s.setpoint_in_packet = false;
-        }
-        _ => {
+        Some(Mode::CC | Mode::CV | Mode::CR | Mode::CP) => {
             s.temperature = read_f32_le(&data[19..23]);
             s.setpoint = read_f32_le(&data[23..27]);
+            s.setpoint_in_packet = true;
         }
+        _ => s.runtime_s = 0,
     }
 
     s.fan_speed = (b5 >> 6) | ((b6 & 0x01) << 2);
@@ -637,12 +636,12 @@ mod tests {
             assert!(mode.is_selectable() || mode.setpoint_range().is_none(), "{mode}");
         }
         assert!(Mode::CAP.is_selectable() && Mode::DCR.is_selectable());
-        assert!(!Mode::ADV.is_selectable() && !Mode::DT.is_selectable());
+        assert!(!Mode::List.is_selectable() && !Mode::DynamicTest.is_selectable());
     }
 
     #[test]
     fn modes_without_a_ble_setpoint_are_rejected() {
-        for mode in [Mode::CAP, Mode::DCR, Mode::ADV] {
+        for mode in [Mode::CAP, Mode::DCR, Mode::List] {
             assert_eq!(build_set_setpoint_cmd(mode, 1.0), Err(InvalidValue::NoSetpoint(mode)));
         }
     }
@@ -698,7 +697,7 @@ mod tests {
     #[test]
     fn mode_labels() {
         assert_eq!(Mode::CC.to_string(), "CC");
-        assert_eq!(Mode::DT.as_str(), "POW [DT]");
+        assert_eq!(Mode::List.as_str(), "LIST");
         assert_eq!(Mode::from_byte(0x05), None);
     }
 
@@ -741,6 +740,36 @@ mod tests {
         assert_eq!(s.temperature, 0.0, "DCR packets carry no temperature");
     }
 
+    /// Mode bytes and packets recorded on the device (HW 2.0 / SW 1.7) while going through
+    /// its screens: beyond voltage and current, these packets are all zeros.
+    #[test]
+    fn front_panel_screens_from_device() {
+        let packet = |b5, b6| {
+            let mut p = [0u8; STATUS_LEN];
+            p[..7].copy_from_slice(&[0xDF, 0x07, 0x03, 0x08, 0x16, b5, b6]);
+            p[STATUS_LEN - 1] = checksum(&p[..STATUS_LEN - 1]);
+            parse_status_packet(&p).unwrap()
+        };
+        for (b5, mode, label) in [
+            (0x04, Mode::List, "LIST"),
+            (0x0C, Mode::Scan, "SCAN"),
+            (0x03, Mode::DynamicTest, "DYNAMIC"),
+            (0x0B, Mode::AutoTest, "AUTO"),
+            (0x0D, Mode::AutoTestReport, "REPORT"),
+        ] {
+            let s = packet(b5, 0x02);
+            assert_eq!((s.mode(), s.mode().unwrap().as_str()), (Some(mode), label));
+            assert!(s.load_on && s.ready && !s.in_menu && !s.setpoint_in_packet);
+            assert!(mode.is_unreachable() && !mode.is_selectable());
+        }
+        // The menu keeps the bits of the last basic mode, but it is not that mode.
+        for b5 in [0x00, 0x08, 0x10, 0x18] {
+            let s = packet(b5, 0x00);
+            assert_eq!(s.mode(), None);
+            assert!(s.in_menu && !s.ready && !s.setpoint_in_packet);
+        }
+    }
+
     #[test]
     fn status_with_bad_checksum_is_rejected() {
         let mut data = hex_to_bytes(HCI_CC_STATUS);
@@ -771,7 +800,7 @@ mod tests {
         let s = parse_status_packet(&data).expect("valid packet");
         assert_eq!(s.mode(), Some(Mode::CC));
         assert_eq!(s.warning, Some(Warning::Reverse));
-        assert!(!s.ready);
+        assert!(!s.ready && !s.in_menu && !s.setpoint_in_packet);
         assert_eq!(s.warning.unwrap().to_string(), "REV");
         assert_eq!(Warning::from_code(0x9).to_string(), "UVP");
         assert_eq!(Warning::from_code(0xB).to_string(), "PROT B");

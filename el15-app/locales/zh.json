@@ -134,5 +134,13 @@
   "flash.stop_warning": "旧固件已被擦除。现在停止会使设备没有固件。如仍要停止，请再次点击停止按钮。",
   "flash.confirm_firmware": "固件：",
   "flash.confirm_device": "设备：",
-  "flash.confirm_image": "写入的映像："
+  "flash.confirm_image": "写入的映像：",
+  "mode.menu": "设备菜单",
+  "mode.list": "高级：LIST（列表）",
+  "mode.scan": "高级：SCAN（扫描）",
+  "mode.dynamic_test": "电源：动态测试",
+  "mode.auto_test": "电源：自动测试",
+  "mode.auto_test_report": "电源：自动测试报告",
+  "mode.front_panel_hint": "由设备控制。测试参数和进度不通过蓝牙发送。",
+  "mode.menu_hint": "未打开任何模式。请在此处或设备上选择。"
 }

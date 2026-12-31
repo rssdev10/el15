@@ -53,6 +53,13 @@ Compared with `el15-bt` 0.1.4:
   async runtime and depends only on `thiserror`. `INTER_COMMAND_GAP` moved to `protocol` and
   is available either way.
 - `serde` is no longer a default feature.
+- Renamed after the device's screens: `Mode::ADV` is `List`, `AdvScan` is `Scan`, `DT` is
+  `DynamicTest`, `POWER` is `AutoTest` and `PowerRpt` is `AutoTestReport`. Their labels changed too,
+  e.g. from `ADV [L]` to `LIST`.
+- The device's menu is no longer reported as CC, CV, CR or CP: `Status::in_menu` is set and
+  `Status::mode()` is `None`.
+- `setpoint_in_packet` is `false` in the menu, in `Scan` and during a warning, where the packet holds
+  zeros. `Scan` used to report a setpoint and temperature of 0.
 - New: the opt-in feature `flash` with the module `firmware`, which checks `.atk` files and updates
   the device over USB.
 - `Device::send` keeps `INTER_COMMAND_GAP` (120 ms) since the previous write from any task,

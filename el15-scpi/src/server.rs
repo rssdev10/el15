@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::Local;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::handlers::{dispatch, CmdKind};
@@ -62,14 +63,21 @@ impl ScpiServer {
         self
     }
 
+    /// Serve until this future is dropped, which also ends the open sessions: a client must
+    /// not keep control of the load after the server was switched off.
     pub async fn run(self) -> std::io::Result<()> {
         let listener = TcpListener::bind(self.config.bind).await?;
         info!("SCPI server listening on {}", self.config.bind);
+        let mut sessions = JoinSet::new();
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = tokio::select! {
+                accepted = listener.accept() => accepted?,
+                // Forget finished sessions.
+                Some(_) = sessions.join_next() => continue,
+            };
             let state = self.state.clone();
             let sink = self.sink.clone();
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 if let Err(e) = handle_session(state, sink, stream, peer).await {
                     error!("SCPI session {peer} error: {e}");
                 }
@@ -149,5 +157,28 @@ impl LogSink for StdoutLogSink {
             e.head,
             reply,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stopping_the_server_ends_its_sessions() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let bind = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = tokio::spawn(ScpiServer::new(SharedState::default(), ScpiServerConfig { bind }).run());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (rx, mut client) = TcpStream::connect(bind).await.unwrap().into_split();
+        let mut replies = BufReader::new(rx).lines();
+        client.write_all(b"*IDN?\n").await.unwrap();
+        assert!(replies.next_line().await.unwrap().is_some());
+
+        server.abort();
+        let _ = server.await;
+        let end = tokio::time::timeout(Duration::from_secs(1), replies.next_line()).await;
+        assert!(matches!(end, Ok(Ok(None) | Err(_))), "the session is still open: {end:?}");
     }
 }

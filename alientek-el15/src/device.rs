@@ -44,6 +44,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Limit for cancelling a connection attempt that timed out.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Limit for [`Device::disconnect`].
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// GATT service UUID exposed by ALIENTEK EL15 (short UUID 0xFFF0).
 /// The writable and notify characteristics live under this service.
 pub const SERVICE_UUID: Uuid = uuid!("0000fff0-0000-1000-8000-00805f9b34fb");
@@ -61,6 +64,8 @@ pub struct DeviceInfo {
     pub rssi: Option<i16>,
     pub is_el15: bool,
     pub(crate) peripheral: Peripheral,
+    /// The adapter that found the device; it reports when the link is lost.
+    pub(crate) central: Adapter,
 }
 
 impl DeviceInfo {
@@ -96,7 +101,7 @@ pub enum DeviceEvent {
     CapCurrent(f32),
     /// Every notification, unfiltered, including those that failed to parse.
     RawNotification(Vec<u8>),
-    /// The notification stream ended.
+    /// The link is gone, whether it was lost or closed. The last event of a connection.
     Disconnected,
 }
 
@@ -170,6 +175,7 @@ pub async fn scan_for_device(target_id: &str, timeout: Duration) -> Result<Optio
                     rssi: props.rssi,
                     is_el15: true,
                     peripheral: p,
+                    central: central.clone(),
                 });
             }
         }
@@ -235,6 +241,7 @@ pub async fn scan_devices_with(opts: ScanOptions) -> Result<Vec<DeviceInfo>> {
                 rssi: props.rssi,
                 is_el15,
                 peripheral: p,
+                central: central.clone(),
             });
         }
         Ok::<_, Error>(out)
@@ -354,7 +361,7 @@ impl Device {
             if was_disconnected {
                 p.connect().await?;
             }
-            Self::build_device(p.clone()).await
+            Self::build_device(p.clone(), &info.central).await
         })
         .await;
 
@@ -365,7 +372,14 @@ impl Device {
         result
     }
 
-    async fn build_device(p: Peripheral) -> Result<(Self, ReceiverStream<DeviceEvent>)> {
+    async fn build_device(
+        p: Peripheral,
+        central: &Adapter,
+    ) -> Result<(Self, ReceiverStream<DeviceEvent>)> {
+        // The notification stream does not end when the link is lost, so watch for that
+        // separately. If it is lost before this, the next step fails.
+        let mut central_events = central.events().await?;
+        let id = p.id();
         p.discover_services().await?;
 
         let (write_char, notify_char) = select_characteristics(&p.characteristics())?;
@@ -385,7 +399,16 @@ impl Device {
         let (tx, rx) = mpsc::channel::<DeviceEvent>(64);
         tokio::spawn(async move {
             let mut stream = notif_stream;
-            while let Some(notif) = stream.next().await {
+            loop {
+                let notif = tokio::select! {
+                    notif = stream.next() => notif,
+                    event = central_events.next() => match event {
+                        Some(CentralEvent::DeviceDisconnected(lost)) if lost == id => None,
+                        Some(_) => continue,
+                        None => None,
+                    },
+                };
+                let Some(notif) = notif else { break };
                 let data = notif.value;
                 let _ = tx.send(DeviceEvent::RawNotification(data.clone())).await;
                 if data.starts_with(&STATUS_HEADER) {
@@ -496,10 +519,18 @@ impl Device {
         self.notify_char.uuid
     }
 
-    pub async fn disconnect(self) -> Result<()> {
-        let _ = self.peripheral.unsubscribe(&self.notify_char).await;
-        self.peripheral.disconnect().await?;
-        Ok(())
+    /// Close the link. Does nothing if it is already gone.
+    ///
+    /// Dropping the `Device` does **not** close it: the EL15 then stays connected, does not
+    /// advertise, and no scan finds it until the program ends. So call this also after an
+    /// error, before scanning again.
+    pub async fn disconnect(&self) -> Result<()> {
+        with_timeout(DISCONNECT_TIMEOUT, "the disconnect", async {
+            let unsubscribe = self.peripheral.unsubscribe(&self.notify_char);
+            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, unsubscribe).await;
+            Ok(self.peripheral.disconnect().await?)
+        })
+        .await
     }
 }
 

@@ -15,6 +15,7 @@ Run the single `el15` binary as a desktop application on **Windows, macOS, or Li
 * Headless command-line mode for test benches and automation
 * USB HID DFU firmware flashing for `.atk` firmware files
 * Internationalised interface
+* Notice when a new version is released (can be turned off in Settings → About)
 * One executable for GUI, CLI, DFU, and SCPI operation
 
 ## Supported platforms

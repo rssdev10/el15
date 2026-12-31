@@ -10,6 +10,7 @@ mod gui;
 mod i18n;
 mod logging;
 mod settings;
+mod update;
 mod usb;
 
 // `rust_i18n::i18n!` MUST be invoked at the crate root so that the generated

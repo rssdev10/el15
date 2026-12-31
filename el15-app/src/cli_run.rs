@@ -70,76 +70,84 @@ pub async fn run(args: Cli) -> Result<()> {
     // From here we are in --no-gui mode: connect to a device + run SCPI server.
     let state = SharedState::default();
 
-    let device_arc = match try_connect(&args, &state).await {
-        Ok(d) => Some(d),
-        Err(e) => {
-            warn!("BLE connect failed: {e:#}. SCPI server will start without a device.");
-            None
-        }
-    };
+    let link = tokio::spawn(keep_connected(args.device.clone(), state.clone()));
 
     if !args.no_scpi {
         let bind = format!("0.0.0.0:{}", args.port).parse()?;
         let server = ScpiServer::new(state.clone(), ScpiServerConfig { bind })
             .with_log_sink(Arc::new(el15_scpi::server::StdoutLogSink));
         info!("starting SCPI server on port {}", args.port);
-        // Drop device handle into background-keep loop (we already pumped events
-        // in `try_connect`) and run the server in the foreground.
-        let _device_keepalive = device_arc;
         server.run().await?;
     } else {
-        info!("--no-scpi specified; connected and idle. Ctrl-C to exit.");
+        info!("--no-scpi specified; only keeping the connection. Ctrl-C to exit.");
         tokio::signal::ctrl_c().await?;
     }
+    link.abort();
     Ok(())
 }
 
-async fn try_connect(args: &Cli, state: &SharedState) -> Result<Arc<Device>> {
+/// A link without a status reply for this long is treated as lost.
+const SILENCE_LIMIT: Duration = Duration::from_secs(8);
+
+/// Connect, and connect again whenever the link is lost.
+async fn keep_connected(target: Option<String>, state: SharedState) {
+    loop {
+        match run_link(target.as_deref(), &state).await {
+            Ok(()) => warn!("device disconnected, looking for it again"),
+            Err(e) => warn!("no connection: {e:#}. Trying again."),
+        }
+        state.set_device(None).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Connect and feed `state` until the link is lost.
+async fn run_link(target: Option<&str>, state: &SharedState) -> Result<()> {
     let devices = scan_devices(Some(Duration::from_secs(5))).await?;
-    let pick = if let Some(target) = &args.device {
-        devices
-            .iter()
-            .find(|d| &d.id == target || d.name.eq_ignore_ascii_case(target))
-            .cloned()
-    } else {
-        devices.iter().find(|d| d.is_el15).cloned()
-    };
-    let info = pick.context("no matching EL15 device found")?;
+    let info = devices
+        .into_iter()
+        .find(|d| target.map_or(d.is_el15, |t| d.id == t || d.name.eq_ignore_ascii_case(t)))
+        .context("no matching EL15 device found")?;
     info!("connecting to {} ({})", info.name, info.id);
     let (dev, mut events) = Device::connect(&info).await?;
     let dev = Arc::new(dev);
+    // Without the handshake the device reports zeros for temperature and setpoint.
+    if let Err(e) = dev.init_handshake().await {
+        let _ = dev.disconnect().await;
+        return Err(e.into());
+    }
     state.set_device(Some(dev.clone())).await;
+    info!("connected");
 
-    // Pump notifications into shared state, in the background.
-    let st_clone = state.clone();
-    let dev_for_poll = dev.clone();
-    tokio::spawn(async move {
-        while let Some(ev) = events.next().await {
-            match ev {
-                DeviceEvent::Status(s) => st_clone.update_status(s).await,
-                DeviceEvent::FirmwareVersion(ver) => info!("firmware version: {ver}"),
-                DeviceEvent::CapCurrent(amps) => info!("CAP discharge current: {amps} A"),
-                DeviceEvent::RawNotification(_) => {}
-                DeviceEvent::Disconnected => {
-                    warn!("device disconnected");
+    let mut poll = tokio::time::interval(Duration::from_millis(500));
+    let mut last_status = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = poll.tick() => {
+                if last_status.elapsed() > SILENCE_LIMIT {
+                    warn!("no status for {} s", SILENCE_LIMIT.as_secs());
+                    break;
+                }
+                if let Err(e) = dev.poll().await {
+                    warn!("poll failed: {e}");
                     break;
                 }
             }
+            event = events.next() => match event {
+                Some(DeviceEvent::Status(s)) => {
+                    last_status = std::time::Instant::now();
+                    state.update_status(s).await;
+                }
+                Some(DeviceEvent::FirmwareVersion(ver)) => info!("firmware version: {ver}"),
+                Some(DeviceEvent::CapCurrent(amps)) => info!("CAP discharge current: {amps} A"),
+                Some(DeviceEvent::RawNotification(_)) => {}
+                Some(DeviceEvent::Disconnected) | None => break,
+            },
         }
-    });
-    // Initial poll, then a periodic poll keeps status fresh even on units that
-    // don't notify spontaneously.
-    let _ = dev_for_poll.poll().await;
-    let dev_for_loop = dev.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if dev_for_loop.poll().await.is_err() {
-                break;
-            }
-        }
-    });
-    Ok(dev)
+    }
+    // While connected, the device does not advertise and could not be found again.
+    let _ = dev.disconnect().await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -367,9 +375,7 @@ async fn run_debug_shell(args: &Cli) -> Result<()> {
     }
 
     // Attempt graceful disconnect
-    if let Ok(d) = Arc::try_unwrap(dev) {
-        let _ = d.disconnect().await;
-    }
+    let _ = dev.disconnect().await;
     println!("Done.");
     Ok(())
 }

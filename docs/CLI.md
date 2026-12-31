@@ -38,6 +38,7 @@ el15 --no-gui --scan
 
 # Connect to a specific BLE device
 el15 --no-gui --device 78:DB:2F:11:22:33
+# If the connection is lost, el15 keeps looking for the device and reconnects by itself
 
 # USB inventory
 el15 --list-usb

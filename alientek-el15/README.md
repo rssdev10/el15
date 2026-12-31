@@ -63,7 +63,9 @@ The device silently drops commands written back-to-back. `Device::send` keeps
 is safe to use; if you write frames over your own link (without the `ble` feature), keep the
 same gap yourself.
 
-To reconnect after a disconnect, scan again and connect with the new `DeviceInfo`.
+When the link is lost, `DeviceEvent::Disconnected` arrives. To reconnect, call `disconnect()` on the old
+`Device`, scan again and connect with the new `DeviceInfo`. Dropping a `Device` does not close the link,
+and the EL15 cannot be found while something is connected to it.
 
 ## Using local sources
 

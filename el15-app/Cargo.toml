@@ -46,8 +46,15 @@ hidapi.workspace = true
 # Image loading (for window icon)
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# Update check
+ureq.workspace = true
+semver.workspace = true
+
 # Open URLs in browser
 open = "5"
+
+[dev-dependencies]
+iced_test.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["wincon"] }

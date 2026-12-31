@@ -38,3 +38,10 @@
   your bench network.
 - For local-only use, run with a firewall rule that restricts the port to
   loopback, or modify the bind address in `el15-scpi/src/server.rs`.
+
+## Update check
+
+- The GUI asks `api.github.com` for the list of releases at the start and when Settings is opened. It sends nothing about
+  the user or the device, but GitHub sees the IP address, as with any request.
+- Turn it off in Settings → About. `--no-gui` never does it.
+- It only shows that a new version exists; downloading and installing are up to you.

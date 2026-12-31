@@ -49,6 +49,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Open URLs in browser
 open = "5"
 
+[dev-dependencies]
+iced_test.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["wincon"] }
 

@@ -26,12 +26,19 @@ use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke};
 use iced::widget::{canvas as canvas_widget, container};
 use iced::{mouse, Color, Element, Length, Point, Rectangle, Size, Theme};
 
-use crate::gui::{Message, Sample, COLOR_CURRENT, COLOR_POWER, COLOR_VOLTAGE};
+use crate::gui::{fmt_duration_short, Message, Sample, COLOR_CURRENT, COLOR_POWER, COLOR_VOLTAGE};
+use crate::i18n::t;
 use crate::settings::{GraphLayout, GraphTimeMode};
 
 /// Graph margins (px).
 const MARGIN_TOP: f32 = 12.0;
 const MARGIN_BOTTOM: f32 = 30.0;
+/// Height of the time labels alone, without the legend under them.
+const X_LABELS_H: f32 = 16.0;
+/// Chart height from which the legend is drawn.
+const LEGEND_MIN_H: f32 = 120.0;
+/// Height one value of the vertical axis needs.
+const Y_LABEL_H: f32 = 11.0;
 const MARGIN_LEFT: f32 = 55.0;
 const MARGIN_RIGHT: f32 = 60.0;
 
@@ -189,11 +196,15 @@ impl<'a> GraphCanvas<'a> {
         grid_color: Color,
         axis_color: Color,
     ) {
+        // The V/I/P buttons under the chart have the trace colours too, so a low chart
+        // gives the legend's space to the traces.
+        let legend = size.height >= LEGEND_MIN_H;
+        let bottom = if legend { MARGIN_BOTTOM } else { X_LABELS_H };
         let ctx = PlotCtx {
             x_off: MARGIN_LEFT,
             y_off: MARGIN_TOP,
             graph_w: (size.width - MARGIN_LEFT - MARGIN_RIGHT).max(1.0),
-            graph_h: (size.height - MARGIN_TOP - MARGIN_BOTTOM).max(1.0),
+            graph_h: (size.height - MARGIN_TOP - bottom).max(1.0),
             t_min_ms,
             span_ms,
             gap_ms,
@@ -234,7 +245,9 @@ impl<'a> GraphCanvas<'a> {
             }
         }
 
-        draw_legend(frame, size, self.show_voltage, self.show_current, self.show_power);
+        if legend {
+            draw_legend(frame, size, self.show_voltage, self.show_current, self.show_power);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -619,8 +632,10 @@ fn decimate(
 
 fn draw_no_data(frame: &mut Frame, size: Size, axis_color: Color) {
     frame.fill_text(canvas::Text {
-        content: "Waiting for data…".into(),
-        position: Point::new(size.width / 2.0 - 60.0, size.height / 2.0),
+        content: t!("graph.waiting").to_string(),
+        position: Point::new(size.width / 2.0, size.height / 2.0),
+        align_x: iced::advanced::text::Alignment::Center,
+        align_y: iced::alignment::Vertical::Center,
         color: axis_color,
         size: 14.0.into(),
         ..Default::default()
@@ -651,8 +666,14 @@ fn draw_grid(frame: &mut Frame, x_off: f32, y_off: f32, graph_w: f32, graph_h: f
     frame.stroke(&border, Stroke::default().with_color(axis_color).with_width(1.0));
 }
 
+/// Every how many grid lines a value fits, so that the numbers of a low plot do not overlap.
+fn y_label_step(graph_h: f32) -> usize {
+    let line_h = graph_h / GRID_LINES as f32;
+    [1, 2].into_iter().find(|&step| line_h * step as f32 >= Y_LABEL_H).unwrap_or(GRID_LINES)
+}
+
 fn draw_y_axis(frame: &mut Frame, x_off: f32, y_off: f32, graph_h: f32, min: f32, max: f32, color: Color) {
-    for i in 0..=GRID_LINES {
+    for i in (0..=GRID_LINES).step_by(y_label_step(graph_h)) {
         let frac = i as f32 / GRID_LINES as f32;
         let val = max - frac * (max - min);
         let y = y_off + frac * graph_h;
@@ -670,7 +691,7 @@ fn draw_y_axis(frame: &mut Frame, x_off: f32, y_off: f32, graph_h: f32, min: f32
 #[allow(clippy::too_many_arguments)]
 fn draw_y_axis_right(frame: &mut Frame, x_off: f32, y_off: f32, graph_h: f32, min: f32, max: f32, color: Color, index: usize) {
     let offset = 4.0 + index as f32 * 30.0;
-    for i in 0..=GRID_LINES {
+    for i in (0..=GRID_LINES).step_by(y_label_step(graph_h)) {
         let frac = i as f32 / GRID_LINES as f32;
         let val = max - frac * (max - min);
         let y = y_off + frac * graph_h;
@@ -727,12 +748,8 @@ fn draw_x_axis(frame: &mut Frame, ctx: &PlotCtx, time_mode: GraphTimeMode, color
 fn fmt_offset(secs: i64) -> String {
     if secs <= 0 {
         "0".to_string()
-    } else if secs >= 3600 {
-        format!("-{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("-{}m{:02}s", secs / 60, secs % 60)
     } else {
-        format!("-{secs}s")
+        format!("-{}", fmt_duration_short(secs))
     }
 }
 
@@ -832,6 +849,16 @@ fn auto_range(values: impl Iterator<Item = f32>, min_span: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_of_the_vertical_axis_never_overlap() {
+        assert_eq!(y_label_step(200.0), 1);
+        for h in 12..300 {
+            let step = y_label_step(h as f32);
+            let gap = h as f32 / GRID_LINES as f32 * step as f32;
+            assert!(gap >= Y_LABEL_H && GRID_LINES.is_multiple_of(step), "{h}: {step}");
+        }
+    }
 
     fn sample_at(when: DateTime<Local>, voltage: f32) -> Sample {
         Sample {

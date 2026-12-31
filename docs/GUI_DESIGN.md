@@ -11,7 +11,7 @@
 │ Voltage (V)                                  │ Run Time             │
 │ 7.9357 V                                     │ 00:00:00             │
 │                                              ├─────────────────────┤
-│ Current (A)                                  │ Temp                 │
+│ Current (A)                                  │ Temperature          │
 │ 0.00000 A                                    │ 28.49 °C             │
 │                                              ├─────────────────────┤
 │ Power (W)                                    │ Set Current          │
@@ -29,7 +29,7 @@
 └────────────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────────────┐
-│ Samples: 847  last: V=7.9357 I=0.0000 P=0.0000  [Clear] [Export]   │
+│ Samples: 847  last: 7.9357 V 0.0000 A 0.0000 W  [Clear] [Export]   │
 └────────────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────────────┐
@@ -64,9 +64,9 @@ Right side — three stacked info cells (mode-dependent):
 
 | Mode | Cell 1 | Cell 2 | Cell 3 |
 |------|--------|--------|--------|
-| CC/CV/CR/CP | Run Time | Temp (°C) | **Editable setpoint** |
+| CC/CV/CR/CP | Run Time | Temperature (°C) | **Editable setpoint** |
 | CAP | Run Time | Capacity (Ah) | Energy (Wh) |
-| DCR | Run Time | Temp (°C), always "---" | Resistance (mΩ) |
+| DCR | Run Time | Temperature (°C), always "---" | Resistance (mΩ) |
 
 DCR status packets carry the two test currents where other modes carry the temperature, so
 there is no temperature reading in DCR; the card shows "---" rather than a false 0.00 °C.
@@ -130,7 +130,7 @@ command exists that could transmit them. Those editors are commented out in `bat
 - Layout modes: Combined (overlaid), Split ↕ (vertical stacked), Split ↔ (horizontal side-by-side)
 - Chart fills all remaining vertical space in the window; resize by dragging the window border
 - Window size is persisted between sessions (saved in settings)
-- Minimum window size: 400×400 px
+- Minimum window size: 800×600 px
 - Combined mode: voltage scale on left axis, current and power scales on right axis (color-coded)
 - **X axis is time-based**, not sample-index based. Points are positioned by timestamp within an
   explicit time domain, and the axis is labelled underneath:
@@ -247,9 +247,7 @@ Responsive card-based layout. On wide windows (≥720px), cards are arranged in 
    - App name + version
    - Repository link (GitHub button opens browser)
 
-Footer: "Settings are saved automatically."
-
-Close button at the bottom.
+Footer: Close button and "Settings are saved automatically."
 
 ## Firmware Update Page
 
@@ -313,10 +311,21 @@ mode (100 meant as Ω would become 12 A). So:
   load off; press again once the mode is confirmed.
 - **A mode change on the front panel** or by SCPI also replaces the value in the setpoint field.
 
-## Disconnection Detection
-- When a BLE poll command fails (device powered off), the app detects disconnection.
-- The DeviceEvent::Disconnected stream event also triggers cleanup.
-- UI resets to disconnected state (clears status, firmware version, device handle).
+## Lost Connection
+- The link counts as lost when the library reports `DeviceEvent::Disconnected`, a poll fails, or no data
+  arrives although the device was asked again.
+- The app then closes the old link and looks for the same device until it is found again. The badge says
+  "Reconnecting…", an amber banner is shown, and the last readings stay on screen until then.
+- **Disconnect** ends the search and resets the UI (status, firmware version, device handle).
+
+## Languages and Window Size
+- Every visible text comes from the locale files, including units of time and the chart's placeholder.
+  Only error details from the firmware file check and USB are in English.
+- In the status bar the texts give way to the badges, so a long mode name never pushes out the load state.
+- In a window lower than 700 px the readings and info cells use smaller digits, which leaves the height to
+  the chart. A chart lower than 120 px has no legend, and its axis shows fewer values so they do not overlap.
+- After a change, draw all screens in all languages and look at them:
+  `EL15_SCREENS=<empty dir> cargo test -p el15-app render_screens -- --ignored`
 
 ## Verbose Logging
 - `--verbose-ble`: enables debug logging for BLE device search and communication.

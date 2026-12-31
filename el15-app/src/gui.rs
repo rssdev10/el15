@@ -1020,6 +1020,7 @@ impl AppState {
             Message::ChangeLanguage(l) => {
                 info!("language -> {l}");
                 self.settings.language = l.clone(); i18n::set_language(&l);
+                self.graph_cache.clear(); // its texts are translated too
                 let _ = settings::save(&self.settings);
             }
             Message::OpenSettings => { info!("open settings"); self.show_settings = true; }
@@ -1043,7 +1044,7 @@ impl AppState {
             Message::SelectFirmwareFile => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Firmware", &["atk"])
-                    .set_title("Choose EL15 firmware image")
+                    .set_title(t!("btn.select_firmware").to_string())
                     .pick_file()
                 {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1566,12 +1567,18 @@ impl AppState {
                     conn_color,
                 ),
                 Space::new().width(12.0),
-                text(format!("{}: {}/5", t!("label.fan"), st.fan_speed)).size(13),
-                Space::new().width(12.0),
-                text(format!("{}: {}", t!("label.mode"), mode_label(&st))).size(13),
-                Space::new().width(12.0),
-                text(format!("{}: {}", t!("label.dev_versions"), self.firmware_version.as_deref().unwrap_or("---"))).size(13),
-                Space::new().width(Length::Fill),
+                // Takes the space the badges leave, so a long mode name cannot push them out.
+                container(
+                    row![
+                        text(format!("{}: {}/5", t!("label.fan"), st.fan_speed)).size(13).wrapping(text::Wrapping::None),
+                        text(format!("{}: {}", t!("label.mode"), mode_label(&st))).size(13).wrapping(text::Wrapping::None),
+                        text(format!("{}: {}", t!("label.dev_versions"), self.firmware_version.as_deref().unwrap_or("---"))).size(13).wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(12),
+                )
+                .width(Length::Fill)
+                .clip(true),
+                Space::new().width(8.0),
                 indicator(&match st.warning {
                         Some(w) => w.to_string(),
                         None if self.last_command_ok => "OK".to_string(),
@@ -1601,11 +1608,13 @@ impl AppState {
         } else {
             self.battery_params_panel()
         };
+        // In a low window smaller digits leave the chart enough height.
+        let digits = if self.low_window() { 36.0 } else { 48.0 };
         let measurement = row![
             column![
-                colored_block(&format!("{} (V)", t!("label.voltage")), &format!("{:.4}", st.voltage), "V", COLOR_VOLTAGE),
-                colored_block(&format!("{} (A)", t!("label.current")), &format!("{:.5}", st.current), "A", COLOR_CURRENT),
-                colored_block(&format!("{} (W)", t!("label.power")),   &format!("{:.5}", st.power),   "W", COLOR_POWER),
+                colored_block(&format!("{} (V)", t!("label.voltage")), &format!("{:.4}", st.voltage), "V", COLOR_VOLTAGE, digits),
+                colored_block(&format!("{} (A)", t!("label.current")), &format!("{:.5}", st.current), "A", COLOR_CURRENT, digits),
+                colored_block(&format!("{} (W)", t!("label.power")),   &format!("{:.5}", st.power),   "W", COLOR_POWER, digits),
             ]
             .spacing(6)
             .width(Length::FillPortion(3)),
@@ -1722,7 +1731,7 @@ impl AppState {
                         .width(Length::Fixed(45.0))
                         .size(12),
                 );
-                time_controls = time_controls.push(text("s").size(11));
+                time_controls = time_controls.push(text(t!("unit.s")).size(11));
                 time_controls = time_controls.push(
                     button(text(t!("btn.set")).size(11)).padding([2, 6]).on_press(Message::ApplyGraphTimeWindow)
                 );
@@ -1848,7 +1857,7 @@ impl AppState {
             self.selected_device.clone(),
             Message::SelectDevice,
         )
-        .placeholder("(no EL15 devices found)");
+        .placeholder(t!("label.no_devices").to_string());
 
         let connect_btn = {
             let label = if connected { t!("btn.disconnect").to_string() } else { t!("btn.connect").to_string() };
@@ -1890,8 +1899,9 @@ impl AppState {
         .style(container::bordered_box)
         .width(Length::Fill);
 
-        // BT health warning (shown when connected but no telemetry is arriving)
-        let bt_warning: Option<Element<'_, Message>> = if connected && !self.bt_healthy {
+        // BT health warning: no telemetry is arriving, or the link is lost and the
+        // readings on screen are old.
+        let bt_warning: Option<Element<'_, Message>> = if (connected && !self.bt_healthy) || (!connected && self.reconnect_pending) {
             let msg = if self.reconnect_pending || self.handshake_sent_at.is_some() {
                 t!("warn.bt_reconnecting").to_string()
             } else {
@@ -1937,7 +1947,13 @@ impl AppState {
         .into()
     }
 
+    /// The window is too low for full-size readings and a usable chart.
+    fn low_window(&self) -> bool {
+        self.settings.window_height < 700.0
+    }
+
     fn right_panel(&self, st: &Status) -> Element<'_, Message> {
+        let low = self.low_window();
         let runtime_secs = st.runtime_s;
         let runtime = format!(
             "{:02}:{:02}:{:02}",
@@ -1960,15 +1976,15 @@ impl AppState {
             .style(container::bordered_box)
             .width(Length::Fill);
             return column![
-                info_card(&lbl_runtime, "---"),
-                info_card(&lbl_temperature, "---"),
+                info_card(low, &lbl_runtime, "---"),
+                info_card(low, &lbl_temperature, "---"),
                 note,
             ]
             .spacing(6)
             .into();
         }
 
-        let runtime_card = info_card(&lbl_runtime, &runtime);
+        let runtime_card = info_card(low, &lbl_runtime, &runtime);
 
         match self.settings.last_mode {
             ModeKind::CC | ModeKind::CV | ModeKind::CR | ModeKind::CP => {
@@ -1977,20 +1993,20 @@ impl AppState {
                 } else {
                     "---".to_string()
                 };
-                let temp_card = info_card(&lbl_temperature, &temperature);
+                let temp_card = info_card(low, &lbl_temperature, &temperature);
                 let setpoint_cell = self.setpoint_editor();
                 column![runtime_card, temp_card, setpoint_cell].spacing(6).into()
             }
             ModeKind::CAP => {
-                let cap_card = info_card(&lbl_capacity, &format!("{:.4} Ah", st.capacity_ah));
-                let energy_card = info_card(&lbl_energy, &format!("{:.4} Wh", st.energy_wh));
+                let cap_card = info_card(low, &lbl_capacity, &format!("{:.4} Ah", st.capacity_ah));
+                let energy_card = info_card(low, &lbl_energy, &format!("{:.4} Wh", st.energy_wh));
                 column![runtime_card, cap_card, energy_card].spacing(6).into()
             }
             ModeKind::DCR => {
                 // DCR packets carry the test currents where the temperature
                 // usually is; there is no reading to show.
-                let temp_card = info_card(&lbl_temperature, "---");
-                let dcr_card = info_card(&lbl_resistance, &format!("{:.1} mΩ", st.dcr_mohm));
+                let temp_card = info_card(low, &lbl_temperature, "---");
+                let dcr_card = info_card(low, &lbl_resistance, &format!("{:.1} mΩ", st.dcr_mohm));
                 column![runtime_card, temp_card, dcr_card].spacing(6).into()
             }
         }
@@ -2496,7 +2512,7 @@ impl AppState {
             Message::SetPollInterval,
         );
         let auto_connect_toggle = button(
-            text(if self.settings.auto_connect { "ON" } else { "OFF" }).size(12),
+            text(on_off(self.settings.auto_connect)).size(12),
         )
         .padding([4, 12])
         .on_press(Message::ToggleAutoConnect);
@@ -2526,6 +2542,7 @@ impl AppState {
                         text(t!("settings.poll")).size(13),
                         text(t!("settings.poll_hint")).size(11),
                     ].spacing(2).width(Length::Fill),
+                    Space::new().width(12.0),
                     poll_pick,
                 ].align_y(iced::Alignment::Center),
                 row![
@@ -2538,9 +2555,10 @@ impl AppState {
                         text(t!("settings.retention")).size(13),
                         text(t!("settings.retention_hint")).size(11),
                     ].spacing(2).width(Length::Fill),
+                    Space::new().width(12.0),
                     retention_input,
                     Space::new().width(4.0),
-                    text("s").size(12),
+                    text(t!("unit.s")).size(12),
                     Space::new().width(6.0),
                     button(text(t!("btn.set")).size(12))
                         .padding([4, 10])
@@ -2555,7 +2573,7 @@ impl AppState {
 
         // ---- SCPI Server card ----
         let scpi_toggle = button(
-            text(if self.settings.scpi.enabled { "ON" } else { "OFF" }).size(12),
+            text(on_off(self.settings.scpi.enabled)).size(12),
         )
         .padding([4, 12])
         .on_press(Message::ToggleScpiEnabled);
@@ -2580,6 +2598,7 @@ impl AppState {
                         text(t!("settings.scpi.port")).size(13),
                         text(t!("settings.scpi_port_hint")).size(11),
                     ].spacing(2).width(Length::Fill),
+                    Space::new().width(12.0),
                     scpi_port_input,
                 ].align_y(iced::Alignment::Center),
             ]
@@ -2656,10 +2675,13 @@ impl AppState {
                 text(t!("settings.title")).size(22),
                 Space::new().height(16.0),
                 cards,
-                Space::new().height(12.0),
-                text(t!("settings.auto_saved")).size(11),
                 Space::new().height(Length::Fill),
-                button(text(t!("btn.close").to_string())).on_press(Message::CloseSettings),
+                row![
+                    button(text(t!("btn.close").to_string())).on_press(Message::CloseSettings),
+                    text(t!("settings.auto_saved")).size(11),
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center),
             ]
             .spacing(0)
             .padding(20),
@@ -2735,11 +2757,11 @@ impl std::fmt::Display for AppTheme {
     }
 }
 
-fn colored_block<'a>(label: &str, value: &str, unit: &str, color: Color) -> Element<'a, Message> {
+fn colored_block<'a>(label: &str, value: &str, unit: &str, color: Color, digits: f32) -> Element<'a, Message> {
     container(
         column![
             text(label.to_string()).size(13),
-            text(format!("{} {}", value, unit)).size(48).color(color),
+            text(format!("{} {}", value, unit)).size(digits).color(color),
         ]
         .spacing(2),
     )
@@ -2772,15 +2794,15 @@ fn mode_label(st: &Status) -> String {
         .unwrap_or_else(|| st.mode().map_or("---", Mode::as_str).to_string())
 }
 
-fn info_card<'a>(label: &str, value: &str) -> Element<'a, Message> {
+fn info_card<'a>(low: bool, label: &str, value: &str) -> Element<'a, Message> {
     container(
         column![
             text(label.to_string()).size(11),
-            text(value.to_string()).size(22),
+            text(value.to_string()).size(if low { 18 } else { 22 }),
         ]
-        .spacing(2),
+        .spacing(if low { 0 } else { 2 }),
     )
-    .padding(8)
+    .padding(if low { [5, 8] } else { [8, 8] })
     .style(container::bordered_box)
     .width(Length::Fill)
     .into()
@@ -2848,30 +2870,33 @@ fn mode_btn_tip<'a>(
         .into()
 }
 
+fn on_off(on: bool) -> String {
+    if on { t!("btn.load_on") } else { t!("btn.load_off") }.to_string()
+}
+
 /// Compact duration for UI labels: `2h05m`, `12m34s`, `45s`.
-fn fmt_duration_short(secs: i64) -> String {
+pub(crate) fn fmt_duration_short(secs: i64) -> String {
     let s = secs.max(0);
+    let (hour, min, sec) = (t!("unit.h"), t!("unit.min"), t!("unit.s"));
     if s >= 3600 {
-        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+        format!("{}{hour}{:02}{min}", s / 3600, (s % 3600) / 60)
     } else if s >= 60 {
-        format!("{}m{:02}s", s / 60, s % 60)
+        format!("{}{min}{:02}{sec}", s / 60, s % 60)
     } else {
-        format!("{s}s")
+        format!("{s}{sec}")
     }
 }
 
 fn samples_summary(samples: &VecDeque<Sample>) -> String {
-    if samples.is_empty() {
-        return "(no samples yet — connect a device)".to_string();
-    }
-    let last = samples.back().unwrap();
-    let first = samples.front().unwrap();
-    let dur = (last.when - first.when).num_seconds().max(0);
+    let (Some(first), Some(last)) = (samples.front(), samples.back()) else {
+        return t!("samples.none").to_string();
+    };
     format!(
-        "from {}  to {}  ({} s)   |   last: V={:.4} I={:.4} P={:.4}",
+        "{} – {} ({})   |   {}: {:.4} V  {:.4} A  {:.4} W",
         first.when.format("%H:%M:%S"),
         last.when.format("%H:%M:%S"),
-        dur, last.voltage, last.current, last.power,
+        fmt_duration_short((last.when - first.when).num_seconds()),
+        t!("samples.last"), last.voltage, last.current, last.power,
     )
 }
 
@@ -3696,6 +3721,101 @@ mod tests {
         let _ = state.update(Message::Disconnected);
         let _ = state.update(Message::LinkLost(0));
         assert!(state.connecting && state.last_status.is_some() && !state.reconnect_pending);
+    }
+
+    /// Draws every screen in every language to PNG files, to look for text that is cut off or
+    /// does not fit. Run it alone, because the language is global:
+    /// `EL15_SCREENS=<dir> cargo test -p el15-app render_screens -- --ignored`
+    #[test]
+    #[ignore = "writes images for a person to look at"]
+    fn render_screens() {
+        let dir = std::path::PathBuf::from(std::env::var("EL15_SCREENS").expect("EL15_SCREENS"));
+        let min = Size::new(800.0, 600.0);
+        let normal = Size::new(900.0, 700.0);
+        let reading = |mode, load_on| Status {
+            voltage: 12.3456,
+            current: 1.23456,
+            power: 15.24138,
+            temperature: 28.05,
+            capacity_ah: 1.2345,
+            energy_wh: 12.345,
+            dcr_mohm: 173.1,
+            dcr_i1: 0.025,
+            dcr_i2: 1.0,
+            runtime_s: 3725,
+            ready: true,
+            ..status(mode, 1.0, load_on)
+        };
+        let in_mode = |mode: ModeKind, load_on| {
+            let mut s = test_state();
+            s.settings.last_mode = mode;
+            s.setpoint_input = format_setpoint(mode, &s.settings.defaults);
+            s.last_status = Some(reading(mode.to_proto(), load_on));
+            s.firmware_version = Some("HW:2.0 SW:1.7".into());
+            s
+        };
+        let on_screen = |st: Status| {
+            let mut s = in_mode(ModeKind::CC, false);
+            s.last_status = Some(st);
+            s
+        };
+        for (lang, ..) in i18n::LANGUAGES {
+            i18n::set_language(lang);
+            let mut screens = vec![
+                ("cc", normal, in_mode(ModeKind::CC, false)),
+                ("cr_min", min, in_mode(ModeKind::CR, true)),
+                ("cap_min", min, in_mode(ModeKind::CAP, false)),
+                ("dcr_min", min, in_mode(ModeKind::DCR, false)),
+                ("list_min", min, on_screen(reading(Mode::List, true))),
+                ("report_min", min, on_screen(reading(Mode::AutoTestReport, false))),
+                ("menu_min", min, on_screen(Status { in_menu: true, ..Default::default() })),
+            ];
+            let mut s = in_mode(ModeKind::CC, true);
+            s.reconnect_pending = true;
+            let now = Local::now();
+            s.samples = (0..600_u32)
+                .map(|i| {
+                    let x = f64::from(i) / 40.0;
+                    let when = now - chrono::Duration::milliseconds(i64::from(600 - i) * 100);
+                    let (voltage, current) = (12.0 + 0.2 * x.sin() as f32, 1.2 + 0.3 * x.cos() as f32);
+                    Sample { voltage, current, power: voltage * current, ..sample_at(when) }
+                })
+                .collect();
+            screens.push(("lost_min", min, s));
+            let mut s = in_mode(ModeKind::CC, true);
+            s.show_confirm = true;
+            screens.push(("confirm_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_settings = true;
+            screens.push(("settings_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_flash_page = true;
+            screens.push(("flash_empty_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_flash_page = true;
+            s.usb_state = dfu_device(0x14);
+            s.flash_file = Some(("atk_el15_v1.7.atk".into(), Ok(firmware())));
+            s.flashing = true;
+            s.flash_stop_armed = true;
+            s.flash_progress = 0.4;
+            screens.push(("flash_stop_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.usb_state = dfu_device(0x14);
+            s.flash_file = Some(("atk_el15_v1.7.atk".into(), Ok(firmware())));
+            s.flash_confirm = true;
+            screens.push(("flash_confirm_min", min, s));
+
+            for (name, size, state) in &mut screens {
+                (state.settings.window_width, state.settings.window_height) = (size.width, size.height);
+                let settings = iced::Settings {
+                    default_font: Font { family: Family::SansSerif, ..Font::DEFAULT },
+                    ..Default::default()
+                };
+                let mut ui = iced_test::Simulator::with_size(settings, *size, state.view());
+                let image = ui.snapshot(&Theme::Dark).unwrap();
+                image.matches_image(dir.join(format!("{name}-{lang}.png"))).unwrap();
+            }
+        }
     }
 
     #[test]

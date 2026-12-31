@@ -1,4 +1,5 @@
-# ALIENTEK EL15 (runtime mode)
+# ALIENTEK EL15 in DFU mode (Settings > Others > DFU): the firmware update uses it as a HID device
+KERNEL=="hidraw*", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="5745", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="5745", MODE="0666", TAG+="uaccess"
-# STM32 DFU bootloader (commonly reused by EL15 in DFU mode)
+# STM32 DFU bootloader
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", MODE="0666", TAG+="uaccess"

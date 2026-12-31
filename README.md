@@ -22,9 +22,9 @@ Run the single `el15` binary as a desktop application on **Windows, macOS, or Li
 
 | Platform | Notes                                                 |
 | -------- | ----------------------------------------------------- |
-| Windows  | Requires libusb through vcpkg for source builds       |
-| macOS    | Requires libusb through Homebrew for source builds    |
-| Linux    | See `packaging/linux/README.txt` for GUI dependencies |
+| Windows  | Requires libusb through vcpkg for source builds; see `packaging/windows/README.txt` |
+| macOS    | One `.dmg` per architecture (`arm64`, `x86_64`); first launch: `packaging/macos/README-unsigned.txt` |
+| Linux    | See `packaging/linux/README.txt` for dependencies and USB access |
 
 Supported features: GUI, CLI, BLE, USB DFU, SCPI
 
@@ -62,9 +62,8 @@ alientek-el15 = { path = "../el15/alientek-el15" }
 ### Requirements
 
 * Rust stable 1.92 or newer
-* libusb 1.0:
+* libusb 1.0 (on macOS it is built in, nothing to install):
 
-  * macOS: `brew install libusb`
   * Debian/Ubuntu Linux: `apt install libusb-1.0-0-dev`
   * Windows: `vcpkg install libusb:x64-windows-static-md`
 * Linux GUI dependencies documented in [`packaging/linux/README.txt`](packaging/linux/README.txt)
@@ -76,6 +75,12 @@ cargo build --release
 
 ./target/release/el15         # Start the desktop GUI
 ./target/release/el15 --help  # Show CLI options
+```
+
+On macOS, build `dist/EL15.app` and `dist/EL15.dmg` for your Mac with:
+
+```bash
+./packaging/macos/create_app_bundle.sh --release --dmg
 ```
 
 ## Command-line examples

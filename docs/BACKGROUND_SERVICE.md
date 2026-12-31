@@ -2,38 +2,44 @@
 
 The `el15` binary can run as a headless TCP SCPI server (no GUI required) so
 remote tools can talk to the load over the network. Each platform ships an
-installer that wires this into the OS service manager.
+installer that starts it at login.
 
-| Platform | Manager           | Install                                                  | Uninstall                                          |
-|----------|-------------------|----------------------------------------------------------|----------------------------------------------------|
-| macOS    | launchd (user)    | `./packaging/macos/install-service.sh`                   | `./packaging/macos/uninstall-service.sh`           |
-| Linux    | systemd `--user`  | `./packaging/linux/install-service.sh`                   | `./packaging/linux/uninstall-service.sh`           |
-| Windows  | `sc.exe` service  | `packaging\windows\install-service.bat [el15.exe] [port]` (elevated) | `packaging\windows\uninstall-service.bat` |
+| Platform | Manager                | Install                                     | Uninstall                                     |
+|----------|------------------------|---------------------------------------------|-----------------------------------------------|
+| macOS    | launchd (user agent)   | `bash packaging/macos/install-service.sh`   | `bash packaging/macos/uninstall-service.sh`   |
+| Linux    | systemd `--user`       | `bash packaging/linux/install-service.sh`   | `bash packaging/linux/uninstall-service.sh`   |
+| Windows  | Task Scheduler         | `packaging\windows\install-service.bat [el15.exe] [port]` (as administrator) | `packaging\windows\uninstall-service.bat` (as administrator) |
 
-All installers honour two environment variables / arguments:
+The scripts are in the source code and in the release archives (`.zip`). Close the application
+first: only one program can use the device at a time.
 
-- `PORT`     — TCP port for the SCPI server (default `5555`).
-- `EL15_BIN` — Absolute path to the `el15` executable (default: lookup via `PATH`,
-  fallback `/usr/local/bin/el15`).
+Settings, given as environment variables on macOS and Linux and as arguments on Windows:
 
-The service runs `el15 --no-gui --port <PORT>` and restarts on crash.
+- `PORT`     — TCP port of the SCPI server (default `5555`).
+- `EL15_BIN` — path of the `el15` executable. By default:
+  - macOS: `EL15.app` in `/Applications` or `~/Applications`, then `el15` in `PATH`;
+  - Linux: `el15` in `PATH`, then the one in the extracted archive;
+  - Windows: `el15.exe` in the extracted archive.
 
-## Choosing between system service and per-user agent
+The server runs `el15 --no-gui --port <PORT>` and is restarted if it fails.
 
-- **macOS / Linux** templates install as **per-user agents** (`LaunchAgents`,
-  `systemctl --user`). This is required because Bluetooth on desktop OSes is
-  bound to the logged-in user session, and a system-wide daemon usually cannot
-  see the BLE adapter.
-- **Windows** uses an LSA service by default; if your Bluetooth stack is
-  per-user (typical), prefer Task Scheduler with an "At log on" trigger as
-  documented in [packaging/windows/README.txt](../packaging/windows/README.txt).
+## Why it runs as the logged-in user
+
+Bluetooth on desktop systems belongs to the user's session, and a system-wide service usually
+cannot use it. So on every platform the server starts at login.
+
+- **macOS**: use the app in Applications and open it once first, to allow Bluetooth. macOS may
+  refuse Bluetooth to a program outside an app bundle.
+- **Linux**: to keep it running without a login, use `loginctl enable-linger`.
+- **Windows**: `el15.exe` cannot run as a Windows service. Scripts up to version 0.1.4 tried to
+  create one; the new scripts remove it.
 
 ## Logs
 
-- macOS: `/tmp/el15.out.log` and `/tmp/el15.err.log`.
+- macOS: `~/Library/Logs/EL15/`.
 - Linux: `journalctl --user -u el15.service -f`.
-- Windows: configure `--log C:\path\to\el15.log` in the service `binPath` if
-  you need persistent logs (otherwise stdout is discarded by `sc.exe`).
+- Windows: none by default. For a log file, add `--log C:\path\to\el15.log` to the arguments of the
+  `EL15` task in Task Scheduler.
 
 ## Security
 

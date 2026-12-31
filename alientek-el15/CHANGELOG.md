@@ -42,7 +42,7 @@ Compared with `el15-bt` 0.1.4:
 - Removed: `MODE_NAMES` (its type was not nameable; use `Mode::as_str`) and
   `Device::watch_central_events` (it exposed btleplug's event type).
 - `Error` is `#[non_exhaustive]` and keeps only the variants the crate returns:
-  `Bluetooth`, `NoAdapter`, `CharacteristicNotFound`.
+  `Bluetooth`, `NoAdapter`, `CharacteristicNotFound`, `Timeout`.
 - New exports: `STATUS_LEN`, `CAP_CURRENT_HEADER`, `FAN_SPEED_MAX`.
 - Bluetooth LE is the default feature `ble`; without it the crate needs no Bluetooth stack or
   async runtime and depends only on `thiserror`. `INTER_COMMAND_GAP` moved to `protocol` and
@@ -52,6 +52,11 @@ Compared with `el15-bt` 0.1.4:
   and writes never overlap. Before, only `send_sequence` paced, and `init_handshake` sent its
   two frames back-to-back. Measured on the device: a 3-command burst without pacing lost the
   mode switch 4 times out of 6; paced, 6 out of 6 took effect.
+- `Device::poll` returns at once while another poll is waiting to be written, so polling faster
+  than `INTER_COMMAND_GAP` cannot delay other commands.
+- `Device::connect` fails with `Error::Timeout` after `CONNECT_TIMEOUT` (10 s). Before, it could
+  wait forever, e.g. on macOS when reconnecting with the `DeviceInfo` of an earlier connection
+  (scan again instead).
 - `Device::connect` only uses characteristics of the EL15 service `FFF0`, preferring `FFF1`.
   Before, it fell back to any writable or notifying characteristic of the peripheral.
 - `build_set_setpoint_cmd` takes the mode, `build_set_setpoint_cmd(mode, value)`, and refuses

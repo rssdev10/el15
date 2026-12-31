@@ -75,6 +75,10 @@ periodic poll becomes one more back-to-back write (`AppState::pause_ticks_for`).
 With the library pacing every write the poll can no longer be dropped, but it
 still delays the burst by one gap.
 
+`Device::poll` skips itself while another poll is still waiting. Without that, a
+50 ms poll timer against the 120 ms gap queued 178 polls in 15 s, and the next
+command went out 21.7 s late.
+
 Re-measured on HW:2.0 / SW:1.7 (macOS, load off), 6 trials per row:
 
 | Sequence                                     | Gap    | Commands that took effect          | ACKs received |

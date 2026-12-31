@@ -38,5 +38,5 @@ pub use protocol::{
 #[cfg(feature = "ble")]
 pub use device::{
     scan_devices, scan_devices_with, scan_for_device, Device, DeviceEvent, DeviceInfo, ScanOptions,
-    SERVICE_UUID,
+    CONNECT_TIMEOUT, SERVICE_UUID,
 };

@@ -60,6 +60,8 @@ The device silently drops commands written back-to-back. `Device::send` keeps
 is safe to use; if you write frames over your own link (without the `ble` feature), keep the
 same gap yourself.
 
+To reconnect after a disconnect, scan again and connect with the new `DeviceInfo`.
+
 ## Using local sources
 
 To try changes to this crate in another project before they are published, point the

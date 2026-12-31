@@ -15,6 +15,10 @@ pub enum Error {
     /// The connected peripheral lacks the EL15 characteristic named here.
     #[error("Required GATT characteristic not found ({0})")]
     CharacteristicNotFound(&'static str),
+
+    /// The operation named here took too long.
+    #[error("Timeout waiting for {0}")]
+    Timeout(&'static str),
 }
 
 /// `Result` with this crate's [`Error`](enum@Error).

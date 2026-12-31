@@ -12,6 +12,8 @@
 //! Multiple devices on the same bench are distinguished by the
 //! `(name, address)` pair surfaced in [`DeviceInfo::display_label`].
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use btleplug::api::{
@@ -33,6 +35,14 @@ use crate::protocol::{
 };
 
 const SCAN_DURATION: Duration = Duration::from_secs(5);
+
+/// How long [`Device::connect`] tries before it gives up with [`Error::Timeout`].
+///
+/// A connection to a device in range takes about a second.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limit for cancelling a connection attempt that timed out.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// GATT service UUID exposed by ALIENTEK EL15 (short UUID 0xFFF0).
 /// The writable and notify characteristics live under this service.
@@ -292,6 +302,36 @@ pub struct Device {
     notify_char: Characteristic,
     /// When the last write finished; held across a write so writes never overlap.
     last_write: Mutex<Option<Instant>>,
+    poll_gate: PollGate,
+}
+
+/// Lets one poll wait at a time.
+#[derive(Default)]
+struct PollGate(AtomicBool);
+
+/// Reopens the gate when the poll is done, failed or was cancelled.
+struct PollGuard<'a>(&'a AtomicBool);
+
+impl PollGate {
+    /// `None` when a poll is already waiting.
+    fn enter(&self) -> Option<PollGuard<'_>> {
+        (!self.0.swap(true, Ordering::AcqRel)).then(|| PollGuard(&self.0))
+    }
+}
+
+impl Drop for PollGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Run `fut` for at most `limit`, then fail with [`Error::Timeout`] naming `what`.
+async fn with_timeout<T>(
+    limit: Duration,
+    what: &'static str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, fut).await.unwrap_or(Err(Error::Timeout(what)))
 }
 
 impl Device {
@@ -302,22 +342,27 @@ impl Device {
     /// before returning the error (best-effort — on cancellation during an
     /// await point the peripheral handle is dropped and the platform layer
     /// typically cleans up).
+    ///
+    /// Gives up with [`Error::Timeout`] after [`CONNECT_TIMEOUT`]. To reconnect after a
+    /// disconnect, scan again: on macOS connecting with the old [`DeviceInfo`] never
+    /// completes and ends in that timeout.
     pub async fn connect(info: &DeviceInfo) -> Result<(Self, ReceiverStream<DeviceEvent>)> {
         let p = info.peripheral.clone();
-        let was_disconnected = !p.is_connected().await?;
-        if was_disconnected {
-            p.connect().await?;
-        }
-
-        match Self::build_device(p.clone()).await {
-            Ok(result) => Ok(result),
-            Err(e) => {
-                if was_disconnected {
-                    let _ = p.disconnect().await;
-                }
-                Err(e)
+        let mut was_disconnected = true;
+        let result = with_timeout(CONNECT_TIMEOUT, "the connection", async {
+            was_disconnected = !p.is_connected().await?;
+            if was_disconnected {
+                p.connect().await?;
             }
+            Self::build_device(p.clone()).await
+        })
+        .await;
+
+        if result.is_err() && was_disconnected {
+            // Also cancels an attempt still pending in the Bluetooth stack.
+            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, p.disconnect()).await;
         }
+        result
     }
 
     async fn build_device(p: Peripheral) -> Result<(Self, ReceiverStream<DeviceEvent>)> {
@@ -366,6 +411,7 @@ impl Device {
                 write_char,
                 notify_char,
                 last_write: Mutex::new(None),
+                poll_gate: PollGate::default(),
             },
             ReceiverStream::new(rx),
         ))
@@ -410,7 +456,15 @@ impl Device {
         Ok(())
     }
 
+    /// Ask for a status packet; it arrives as [`DeviceEvent::Status`].
+    ///
+    /// Returns at once if another poll is still waiting to be written, because that
+    /// one's reply serves both. Polling faster than [`INTER_COMMAND_GAP`] therefore
+    /// never builds a queue that commands such as load off would have to wait behind.
     pub async fn poll(&self) -> Result<()> {
+        let Some(_guard) = self.poll_gate.enter() else {
+            return Ok(());
+        };
         self.send(&POLL_PKT).await
     }
 
@@ -474,6 +528,24 @@ mod tests {
         ]
         .into_iter()
         .collect()
+    }
+
+    #[test]
+    fn only_one_poll_waits_at_a_time() {
+        let gate = PollGate::default();
+        let first = gate.enter();
+        assert!(first.is_some());
+        assert!(gate.enter().is_none(), "a second poll must not queue");
+        // Done, failed or cancelled: dropping the guard lets the next poll in.
+        drop(first);
+        assert!(gate.enter().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_completes_times_out() {
+        let r = with_timeout(CONNECT_TIMEOUT, "the connection", std::future::pending::<Result<()>>()).await;
+        assert!(matches!(r, Err(Error::Timeout("the connection"))));
+        assert_eq!(with_timeout(CONNECT_TIMEOUT, "x", async { Ok(1) }).await.unwrap(), 1);
     }
 
     #[test]

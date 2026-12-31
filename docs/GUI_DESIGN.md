@@ -48,7 +48,7 @@
 - Firmware version: shown as `HW:X.Y SW:X.Y` after device connects; `---` when disconnected (label `label.dev_versions`)
 - "App update: X.Y.Z" button, left of the OK indicator, only when a newer version of the app is released;
   opens the GitHub releases page
-- OK/ERR/warning indicator (right-aligned)
+- OK/ERR/warning indicator (right-aligned). ERR stays until the next command
 
 ### 2. Measurement Area
 Left side — three large measurement cards with colored borders:
@@ -92,7 +92,7 @@ or the timer — those are front-panel settings. See `docs/BT_PROTOCOL.md`.
 
 - Line 1: **Discharge current** input (A, range 0–12, i.e. 0–12000 mA) + "Set" button. This is
   sent to the device with opcode `0x05`. "Set" is disabled while no device is connected or the
-  value is out of range.
+  value is out of range; Enter does nothing then.
 - Line 2: a static note that Cutoff / Timer are set on the device and are not available over
   Bluetooth.
 - Line 3 (temporary removed): **"On device: N.NNN A (NNNN mA)"** — the value read back with `0x0A` after each write.
@@ -240,6 +240,8 @@ Responsive card-based layout. On wide windows (≥720px), cards are arranged in 
 2. **SCPI Server**
    - Enable SCPI server (toggle)
    - SCPI port (text input; helper text below)
+   - Why the server is not running although it is on, e.g. the port is in use (red)
+   - Switching it off also ends the open client sessions
 
 3. **Maintenance**
    - Description text
@@ -304,6 +306,9 @@ Only after "Continue" does flashing actually begin.
 Enabled only while an upgrade is running. Before erasing begins it stops at once. After that the old
 firmware is gone, so the first press shows a warning and the second one stops.
 
+Closing the window during an update works the same way: the first time shows a warning, the second closes.
+(Cmd+Q on macOS quits without asking.)
+
 ## Mode and Setpoint Safety
 
 The device refuses a mode change while the load is on, but applies the next setpoint to its current
@@ -315,6 +320,9 @@ mode (100 meant as Ω would become 12 A). So:
   once the new mode is confirmed. An invalid value is refused, not clamped.
 - **Enable Load** and DCR **Start** switch the mode first if the device is in another one, and leave the
   load off; press again once the mode is confirmed.
+- **A setpoint change with the device's knob** or by SCPI replaces the value in the setpoint field, unless
+  the user is typing there. Only a change counts, because a packet may still carry the previous setpoint
+  after "Set".
 - **A mode change on the front panel** or by SCPI also replaces the value in the setpoint field.
 
 ## Lost Connection
@@ -322,7 +330,11 @@ mode (100 meant as Ω would become 12 A). So:
   arrives although the device was asked again.
 - The app then closes the old link and looks for the same device until it is found again. The badge says
   "Reconnecting…", an amber banner is shown, and the last readings stay on screen until then.
-- **Disconnect** ends the search and resets the UI (status, firmware version, device handle).
+- **Disconnect** ends the search, also in the middle of an attempt, and resets the UI (status, firmware
+  version, device handle). While connecting or searching the button is therefore Disconnect, not Connect.
+- **Connect** after a disconnect looks for the device again first; the system does not accept the old
+  scan result. A scan while connected keeps the connected device in the list.
+- "Searching…" is shown only while a scan is running.
 
 ## Languages and Window Size
 - Every visible text comes from the locale files, including units of time and the chart's placeholder.

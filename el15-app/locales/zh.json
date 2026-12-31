@@ -159,5 +159,7 @@
   "update.failed": "检查失败，请确认网络连接",
   "update.auto": "自动检查更新",
   "btn.check_updates": "检查更新",
-  "btn.download": "下载"
+  "btn.download": "下载",
+  "settings.scpi.failed": "服务器未运行",
+  "flash.close_warning": "正在更新固件。现在关闭会使设备没有固件。如仍要关闭，请再次关闭窗口。"
 }

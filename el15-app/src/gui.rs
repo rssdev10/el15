@@ -189,6 +189,9 @@ pub enum Message {
     // ---- BT watchdog / auto-reconnect ----
     TriggerReconnect,
     ReconnectFound(DeviceInfo),
+    ReconnectNotFound,
+    /// Writing to the device failed on this connection (see `AppState::link`).
+    LinkLost(u64),
     Noop,
 }
 
@@ -295,6 +298,10 @@ pub struct AppState {
     bt_healthy: bool,
     /// Auto-reconnect is pending: reconnect as soon as the current disconnect completes.
     reconnect_pending: bool,
+    /// A reconnect scan is running; there must be only one.
+    reconnect_scanning: bool,
+    /// Counts connections, to tell a late error of an earlier one.
+    link: u64,
 }
 
 
@@ -364,6 +371,8 @@ impl AppState {
             handshake_sent_at: None,
             bt_healthy: false,
             reconnect_pending: false,
+            reconnect_scanning: false,
+            link: 0,
         };
 
         // If a previously connected device ID is saved, do a quick targeted scan
@@ -407,6 +416,17 @@ impl AppState {
     fn device_in_mode(&self, mode: ModeKind) -> bool {
         self.pending_mode_switch.is_none()
             && self.last_status.as_ref().and_then(Status::mode) == Some(mode.to_proto())
+    }
+
+    /// Give up the current link and look for the device again.
+    fn reconnect(&mut self) -> Task<Message> {
+        self.reconnect_pending = true;
+        self.bt_healthy = false;
+        self.handshake_sent_at = None;
+        match self.device.take() {
+            Some(dev) => close_link(dev),
+            None => self.update(Message::TriggerReconnect),
+        }
     }
 
     /// Ask the device to change to `mode`. Its setpoint follows once a status packet
@@ -647,23 +667,7 @@ impl AppState {
                         && sent_at.elapsed() > Duration::from_secs(3)
                     {
                         warn!("watchdog: probe timeout — forcing reconnect");
-                        self.handshake_sent_at = None;
-                        self.bt_healthy = false;
-                        self.reconnect_pending = true;
-                        // Drop our device reference so the Arc can eventually
-                        // be fully released, then emit Disconnected to drive the
-                        // reconnect path.
-                        if let Some(owned) = self.device.take() {
-                            return Task::perform(
-                                async move {
-                                    if let Ok(d) = Arc::try_unwrap(owned) {
-                                        let _ = d.disconnect().await;
-                                    }
-                                    Message::Disconnected
-                                },
-                                |m| m,
-                            );
-                        }
+                        return self.reconnect();
                     }
                     // If no status packet received for 5 s and no probe is in flight,
                     // send a handshake to check whether the device is still responsive.
@@ -690,11 +694,15 @@ impl AppState {
                         );
                     }
                     // ----------------------------------------------------------------
+                    let link = self.link;
                     return Task::perform(
                         async move {
                             match dev.poll().await {
                                 Ok(_) => Message::Noop,
-                                Err(_) => Message::Disconnected,
+                                Err(e) => {
+                                    warn!("poll failed: {e}");
+                                    Message::LinkLost(link)
+                                }
                             }
                         },
                         |m| m,
@@ -736,6 +744,15 @@ impl AppState {
                     });
                 }
                 self.devices = list;
+                // Keep looking for a known device that is off or out of range.
+                if self.devices.is_empty()
+                    && self.settings.auto_connect
+                    && self.settings.last_device_id.is_some()
+                    && self.device.is_none()
+                {
+                    self.reconnect_pending = true;
+                    return self.update(Message::TriggerReconnect);
+                }
                 // Auto-connect if enabled and not already connected
                 if self.settings.auto_connect && self.device.is_none() && !self.connecting
                     && self.selected_device.is_some()
@@ -786,6 +803,8 @@ impl AppState {
             Message::Connected(id) => {
                 info!("connected to {id}");
                 self.connecting = false;
+                self.reconnect_pending = false;
+                self.link += 1;
                 self.settings.last_device_id = Some(id);
                 let _ = settings::save(&self.settings);
                 self.last_data_time = Some(std::time::Instant::now());
@@ -827,6 +846,14 @@ impl AppState {
                 warn!("connect failed: {e}");
                 self.connecting = false;
                 self.last_command_ok = false;
+                if self.reconnect_pending {
+                    return self.update(Message::TriggerReconnect);
+                }
+            }
+            Message::LinkLost(link) => {
+                if link == self.link && self.device.is_some() {
+                    return self.reconnect();
+                }
             }
             Message::Disconnect => {
                 // User-initiated: cancel any pending auto-reconnect and clear
@@ -836,20 +863,15 @@ impl AppState {
                 self.handshake_sent_at = None;
                 self.firmware_version = None;
                 if let Some(dev) = self.device.take() {
-                    return Task::perform(
-                        async move {
-                            if let Ok(d) = Arc::try_unwrap(dev) {
-                                let _ = d.disconnect().await;
-                            }
-                            Message::Disconnected
-                        },
-                        |m| m,
-                    );
+                    return close_link(dev);
                 }
             }
             Message::Disconnected => {
+                // The old link is closed; do not touch one opened in the meantime.
+                if self.device.is_some() || self.connecting {
+                    return Task::none();
+                }
                 info!("disconnected");
-                self.device = None;
                 self.last_status = None;
                 // Keep firmware_version so it remains visible while reconnecting.
                 // It will be refreshed by the next successful handshake.
@@ -931,17 +953,7 @@ impl AppState {
                         return Task::none();
                     }
                     info!("device pushed disconnect");
-                    // Device dropped the link unexpectedly — schedule auto-reconnect.
-                    self.reconnect_pending = true;
-                    self.device = None;
-                    self.last_status = None;
-                    // Keep firmware_version so it stays visible during reconnect.
-                    self.last_data_time = None;
-                    self.bt_healthy = false;
-                    self.handshake_sent_at = None;
-                    let scpi_state = self.scpi_state.clone();
-                    tokio::spawn(async move { scpi_state.set_device(None).await; });
-                    return self.update(Message::TriggerReconnect);
+                    return self.reconnect();
                 }
             },
             Message::SetMode(mk) => {
@@ -1407,8 +1419,11 @@ impl AppState {
             }
             Message::TriggerReconnect => {
                 if !self.reconnect_pending { return Task::none(); }
-                if self.connecting || self.device.is_some() { return Task::none(); }
+                if self.connecting || self.device.is_some() || self.reconnect_scanning {
+                    return Task::none();
+                }
                 if let Some(known_id) = self.settings.last_device_id.clone() {
+                    self.reconnect_scanning = true;
                     info!("auto-reconnect: scanning for {known_id}");
                     return Task::perform(
                         async move {
@@ -1416,14 +1431,23 @@ impl AppState {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             match scan_for_device(&known_id, Duration::from_secs(5)).await {
                                 Ok(Some(info)) => Message::ReconnectFound(info),
-                                _ => Message::TriggerReconnect, // not found — retry
+                                Ok(None) => Message::ReconnectNotFound,
+                                Err(e) => {
+                                    warn!("auto-reconnect: scan failed: {e}");
+                                    Message::ReconnectNotFound
+                                }
                             }
                         },
                         |m| m,
                     );
                 }
             }
+            Message::ReconnectNotFound => {
+                self.reconnect_scanning = false;
+                return self.update(Message::TriggerReconnect);
+            }
             Message::ReconnectFound(info) => {
+                self.reconnect_scanning = false;
                 if !self.reconnect_pending { return Task::none(); }
                 info!("auto-reconnect: found device {}", info.id);
                 self.devices = vec![info.clone()];
@@ -2946,6 +2970,20 @@ fn stored_setpoint(settings: &Settings, mode: ModeKind) -> Option<f32> {
     }
 }
 
+/// Close the link even though the SCPI server also holds the device: while connected, the
+/// EL15 does not advertise and could not be found again.
+fn close_link(dev: Arc<Device>) -> Task<Message> {
+    Task::perform(
+        async move {
+            if let Err(e) = dev.disconnect().await {
+                warn!("disconnect: {e}");
+            }
+            Message::Disconnected
+        },
+        |m| m,
+    )
+}
+
 /// Load platform-specific system fonts for CJK, Devanagari, and symbol fallback.
 async fn perform_scan() -> Vec<DeviceInfo> {
     match scan_devices(Some(Duration::from_secs(5))).await {
@@ -3093,6 +3131,8 @@ mod tests {
             handshake_sent_at: None,
             bt_healthy: false,
             reconnect_pending: false,
+            reconnect_scanning: false,
+            link: 0,
         }
     }
 
@@ -3607,6 +3647,55 @@ mod tests {
         assert_eq!(state.sync_mode(&trip), ModeSync::Done);
         assert_eq!(state.settings.last_mode, ModeKind::CC);
         assert_eq!(state.settings.defaults.cc_amps, 1.5);
+    }
+
+    #[test]
+    fn a_failed_reconnect_is_tried_again() {
+        let mut state = test_state();
+        state.settings.last_device_id = Some("known".into());
+        // The first connection was refused: nothing to go back to.
+        state.connecting = true;
+        let _ = state.update(Message::ConnectFailed("x".into()));
+        assert!(!state.connecting && !state.reconnect_scanning);
+
+        let _ = state.reconnect();
+        assert!(state.reconnect_pending && state.reconnect_scanning);
+        // Not found, and found but the connection failed: both go on looking.
+        let _ = state.update(Message::ReconnectNotFound);
+        assert!(state.reconnect_scanning);
+        state.reconnect_scanning = false;
+        state.connecting = true;
+        let _ = state.update(Message::ConnectFailed("x".into()));
+        assert!(!state.connecting && state.reconnect_scanning);
+
+        // Until the user disconnects.
+        let _ = state.update(Message::Disconnect);
+        let _ = state.update(Message::ReconnectNotFound);
+        assert!(!state.reconnect_scanning);
+    }
+
+    #[test]
+    fn a_known_device_that_is_off_is_waited_for() {
+        let mut state = test_state();
+        let _ = state.update(Message::ScanResult(vec![]));
+        assert!(!state.reconnect_pending, "no known device");
+        state.settings.last_device_id = Some("known".into());
+        state.settings.auto_connect = false;
+        let _ = state.update(Message::ScanResult(vec![]));
+        assert!(!state.reconnect_pending, "auto-connect is off");
+        state.settings.auto_connect = true;
+        let _ = state.update(Message::ScanResult(vec![]));
+        assert!(state.reconnect_scanning);
+    }
+
+    #[test]
+    fn closing_an_old_link_does_not_touch_a_new_connection() {
+        let mut state = test_state();
+        state.connecting = true;
+        state.last_status = Some(status(Mode::CC, 1.0, false));
+        let _ = state.update(Message::Disconnected);
+        let _ = state.update(Message::LinkLost(0));
+        assert!(state.connecting && state.last_status.is_some() && !state.reconnect_pending);
     }
 
     #[test]

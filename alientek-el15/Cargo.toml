@@ -27,7 +27,7 @@ thiserror.workspace = true
 serde = { workspace = true, optional = true }
 btleplug = { workspace = true, optional = true }
 # Only what the library uses; applications bring their own runtime.
-tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
 tokio-stream = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }

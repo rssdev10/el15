@@ -20,7 +20,7 @@ Compared with `el15-bt` 0.1.4:
 
 - Renamed: the crate `el15-bt` is now `alientek-el15` (`use alientek_el15::...`); the tracing
   target is `alientek_el15`.
-- It requires only tokio's `rt`, `sync` and `time` features; applications bring their own
+- It requires only tokio's `macros`, `rt`, `sync` and `time` features; applications bring their own
   runtime (`Device::connect` spawns a task, so it must run inside one).
 - Renamed: `EL15Status` is now `Status`, `EL15_SERVICE_UUID` is `SERVICE_UUID`, `HEADER` is
   `STATUS_HEADER`.
@@ -78,3 +78,7 @@ Compared with `el15-bt` 0.1.4:
   CP 0–150 W) and modes without a BLE setpoint. `build_set_cap_current_cmd` refuses values
   outside 0–12 A instead of clamping them. Both return `Result<Vec<u8>, InvalidValue>` and
   refuse NaN and infinity. Before, NaN reached the wire (`clamp` keeps it).
+- `DeviceEvent::Disconnected` is now sent when the Bluetooth link is lost, e.g. because the device was
+  switched off. Before, it was not sent and only the next command failed.
+- `Device::disconnect` takes `&self`, so a `Device` shared in an `Arc` can be closed. Dropping a `Device`
+  does not close the link, and a connected EL15 cannot be found by a scan.

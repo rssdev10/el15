@@ -253,5 +253,9 @@ pub fn load() -> Settings {
 }
 
 pub fn save(s: &Settings) -> Result<(), confy::ConfyError> {
+    // Unit tests drive the GUI's state machine; they must not overwrite the user's file.
+    if cfg!(test) {
+        return Ok(());
+    }
     confy::store(APP, CFG, s)
 }

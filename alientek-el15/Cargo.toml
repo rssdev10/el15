@@ -20,6 +20,7 @@ default = ["ble"]
 ble = ["dep:btleplug", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:uuid", "dep:tracing"]
 # Serialize/Deserialize for `Status`, `Mode`, `Warning` and `FirmwareVersion`.
 serde = ["dep:serde"]
+flash = ["dep:hidapi"]
 
 [dependencies]
 thiserror.workspace = true
@@ -31,6 +32,7 @@ tokio-stream = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+hidapi = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

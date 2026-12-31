@@ -14,7 +14,7 @@ name = "el15"
 path = "src/main.rs"
 
 [dependencies]
-alientek-el15 = { path = "../alientek-el15", version = "0.1" }
+alientek-el15 = { path = "../alientek-el15", version = "0.1", features = ["flash"] }
 el15-scpi = { path = "../el15-scpi" }
 
 clap.workspace = true
@@ -40,7 +40,7 @@ rfd.workspace = true
 # USB / DFU
 nusb.workspace = true
 rusb.workspace = true
-hidapi = "2"
+hidapi.workspace = true
 
 # Image loading (for window icon)
 image = { version = "0.25", default-features = false, features = ["png"] }

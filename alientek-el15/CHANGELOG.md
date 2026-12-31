@@ -53,6 +53,8 @@ Compared with `el15-bt` 0.1.4:
   async runtime and depends only on `thiserror`. `INTER_COMMAND_GAP` moved to `protocol` and
   is available either way.
 - `serde` is no longer a default feature.
+- New: the opt-in feature `flash` with the module `firmware`, which checks `.atk` files and updates
+  the device over USB.
 - `Device::send` keeps `INTER_COMMAND_GAP` (120 ms) since the previous write from any task,
   and writes never overlap. Before, only `send_sequence` paced, and `init_handshake` sent its
   two frames back-to-back. Measured on the device: a 3-command burst without pacing lost the

@@ -60,9 +60,14 @@ jobs:
           cargo clippy -p alientek-el15 --all-targets --no-default-features -- -D warnings
           cargo test -p alientek-el15 --no-default-features
 
+      - name: Library with all features
+        run: |
+          cargo clippy -p alientek-el15 --all-targets --all-features -- -D warnings
+          cargo test -p alientek-el15 --all-features
+
       # The library is published on crates.io; check what docs.rs and crates.io would get.
       - name: Library docs
-        run: cargo doc -p alientek-el15 --no-deps
+        run: cargo doc -p alientek-el15 --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 

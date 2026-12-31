@@ -9,12 +9,14 @@
 //! - [`protocol`]: command frames, the checksum, and parsers for the device's replies.
 //! - `device` (feature `ble`): scanning, connecting, and a `Device` handle that sends
 //!   commands and turns notifications into `DeviceEvent`s.
+//! - `firmware` (feature `flash`): checking firmware files and updating the device over USB.
 //!
 //! ## Cargo features
 //!
 //! - `ble` (default): Bluetooth LE through `btleplug` — `scan_devices`, `Device::connect`
 //!   and the notification pump. Without it the crate keeps the command frames, the checksum
 //!   and the reply parsers, and needs no Bluetooth stack or async runtime to build.
+//! - `flash`: updates the device's firmware over USB (module `firmware`), through `hidapi`.
 //! - `serde`: `Serialize`/`Deserialize` for [`Status`], [`Mode`], [`Warning`] and
 //!   [`FirmwareVersion`].
 
@@ -23,6 +25,8 @@ pub mod protocol;
 pub mod device;
 #[cfg(feature = "ble")]
 pub mod error;
+#[cfg(feature = "flash")]
+pub mod firmware;
 
 #[cfg(feature = "ble")]
 pub use error::{Error, Result};

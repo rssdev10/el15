@@ -1,8 +1,17 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::Duration;
 
-use alientek_el15::{Device, Status, Mode};
+use futures::future::BoxFuture;
+use futures::FutureExt;
+use tokio::sync::{watch, Mutex, MutexGuard};
+
+use alientek_el15::{build_mode_cmd, Device, Mode, Status};
+
+/// How often a mode change is sent before it counts as refused, and how long the
+/// device gets to report the new mode each time.
+const MODE_ATTEMPTS: usize = 4;
+const MODE_REPLY_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Errors kept for `SYST:ERR?`; when full, the newest becomes "Queue overflow".
 const ERROR_QUEUE_LEN: usize = 16;
@@ -15,6 +24,7 @@ impl ScpiError {
     pub const NONE: Self = Self(0, "No error");
     pub const DATA_TYPE: Self = Self(-104, "Data type error");
     pub const SETTINGS_CONFLICT: Self = Self(-221, "Settings conflict");
+    pub const HARDWARE: Self = Self(-240, "Hardware error");
     pub const OUT_OF_RANGE: Self = Self(-222, "Data out of range");
     pub const ILLEGAL_PARAMETER: Self = Self(-224, "Illegal parameter value");
     pub const QUEUE_OVERFLOW: Self = Self(-350, "Queue overflow");
@@ -34,14 +44,36 @@ pub enum Refused {
     Function,
 }
 
+/// What the handlers need from the device; tests put a simulated one behind it.
+pub trait Link: Send + Sync {
+    /// Write a frame; `false` when that failed.
+    fn send<'a>(&'a self, frame: &'a [u8]) -> BoxFuture<'a, bool>;
+    /// Ask for a status packet, which arrives through [`SharedState::update_status`].
+    fn poll(&self) -> BoxFuture<'_, bool>;
+}
+
+impl Link for Device {
+    fn send<'a>(&'a self, frame: &'a [u8]) -> BoxFuture<'a, bool> {
+        Device::send(self, frame).map(|r| r.is_ok()).boxed()
+    }
+
+    fn poll(&self) -> BoxFuture<'_, bool> {
+        Device::poll(self).map(|r| r.is_ok()).boxed()
+    }
+}
+
 /// Shared device + last-known-status used by every SCPI session.
 #[derive(Clone)]
 pub struct SharedState {
     inner: Arc<Mutex<Inner>>,
+    /// The mode in the device's last status packet; `None` until it reported one.
+    device_mode: Arc<watch::Sender<Option<Mode>>>,
+    /// Held while mode and setpoint are changed, so clients cannot interleave.
+    settings: Arc<Mutex<()>>,
 }
 
 struct Inner {
-    pub device: Option<Arc<Device>>,
+    pub device: Option<Arc<dyn Link>>,
     pub status: Status,
     pub setpoint_cc: f32,
     pub setpoint_cv: f32,
@@ -66,13 +98,44 @@ impl Default for SharedState {
                 errors: VecDeque::new(),
                 refused: None,
             })),
+            device_mode: Arc::new(watch::channel(None).0),
+            settings: Arc::default(),
         }
     }
 }
 
 impl SharedState {
     pub async fn set_device(&self, dev: Option<Arc<Device>>) {
-        self.inner.lock().await.device = dev;
+        self.set_link(dev.map(|d| d as Arc<dyn Link>)).await;
+    }
+
+    pub(crate) async fn set_link(&self, link: Option<Arc<dyn Link>>) {
+        self.inner.lock().await.device = link;
+        self.device_mode.send_replace(None);
+    }
+
+    pub async fn lock_settings(&self) -> MutexGuard<'_, ()> {
+        self.settings.lock().await
+    }
+
+    /// Put the device in `mode` and wait until it reports that mode.
+    ///
+    /// `false` when it does not: the device refuses a mode change while the load is on.
+    pub async fn switch_mode(&self, link: &dyn Link, mode: Mode) -> bool {
+        let mut reported = self.device_mode.subscribe();
+        for _ in 0..MODE_ATTEMPTS {
+            link.send(&build_mode_cmd(mode)).await;
+            link.poll().await;
+            let confirmed = reported.wait_for(|m| *m == Some(mode));
+            if tokio::time::timeout(MODE_REPLY_TIMEOUT, confirmed).await.is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn device_mode(&self) -> Option<Mode> {
+        *self.device_mode.borrow()
     }
 
     pub async fn update_status(&self, status: Status) {
@@ -80,6 +143,7 @@ impl SharedState {
         if let Some(m) = status.mode() {
             g.last_mode = m;
         }
+        self.device_mode.send_replace(status.mode());
         g.status = status;
     }
 
@@ -139,7 +203,7 @@ impl SharedState {
 }
 
 pub struct StateSnapshot {
-    pub device: Option<Arc<Device>>,
+    pub device: Option<Arc<dyn Link>>,
     pub status: Status,
     pub setpoint_cc: f32,
     pub setpoint_cv: f32,

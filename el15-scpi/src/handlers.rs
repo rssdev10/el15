@@ -1,7 +1,7 @@
 //! SCPI command dispatcher. Maps a subset of the RIGOL DL3000 command tree
 //! onto EL15 BT operations.
 
-use alientek_el15::{build_mode_cmd, build_set_setpoint_cmd, Mode, CMD_LOAD_OFF, CMD_LOAD_ON};
+use alientek_el15::{build_set_setpoint_cmd, Mode, CMD_LOAD_OFF, CMD_LOAD_ON};
 
 use crate::state::{Refused, ScpiError, SharedState};
 
@@ -75,10 +75,6 @@ async fn handle(state: &SharedState, head: &str, args: &str, is_query: bool) -> 
                 let m = state.snapshot().await.last_mode;
                 Some(scpi_func(m).to_string())
             } else if let Some(mode) = parse_mode(args) {
-                // Choosing the mode again does not correct its refused setpoint.
-                if state.refused().await != Some(Refused::Setpoint(mode)) {
-                    state.set_refused(None).await;
-                }
                 send_mode(state, mode).await;
                 None
             } else {
@@ -203,23 +199,46 @@ async fn handle_setpoint(state: &SharedState, mode: Mode, args: &str, is_query: 
             return None;
         }
     };
+    let _settings = state.lock_settings().await;
+    if let Some(d) = state.snapshot().await.device {
+        // The device applies the value to whatever mode it is in: 10 meant as Ohms would
+        // become 10 A. So send it only once the device reports the right mode.
+        let error = if state.device_mode() != Some(mode) && !state.switch_mode(&*d, mode).await {
+            Some(ScpiError::SETTINGS_CONFLICT)
+        } else if !d.send(&frame).await {
+            Some(ScpiError::HARDWARE)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            tracing::warn!("SCPI setpoint not applied: {error}");
+            state.push_error(error).await;
+            state.set_refused(Some(Refused::Setpoint(mode))).await;
+            return None;
+        }
+    } else {
+        state.set_mode(mode).await;
+    }
     state.set_setpoint(mode, value).await;
     state.set_refused(None).await;
-    if let Some(d) = state.snapshot().await.device {
-        // Make sure we are in the right mode first, then send setpoint.
-        if state.snapshot().await.last_mode != mode {
-            let _ = d.send(&build_mode_cmd(mode)).await;
-            state.set_mode(mode).await;
-        }
-        let _ = d.send(&frame).await;
-    }
     None
 }
 
 async fn send_mode(state: &SharedState, mode: Mode) {
-    state.set_mode(mode).await;
+    let _settings = state.lock_settings().await;
     if let Some(d) = state.snapshot().await.device {
-        let _ = d.send(&build_mode_cmd(mode)).await;
+        if !state.switch_mode(&*d, mode).await {
+            tracing::warn!("SCPI mode change to {mode} refused by the device");
+            state.push_error(ScpiError::SETTINGS_CONFLICT).await;
+            state.set_refused(Some(Refused::Function)).await;
+            return;
+        }
+    } else {
+        state.set_mode(mode).await;
+    }
+    // Choosing the mode again does not correct its refused setpoint.
+    if state.refused().await != Some(Refused::Setpoint(mode)) {
+        state.set_refused(None).await;
     }
 }
 
@@ -273,6 +292,89 @@ mod tests {
 
     async fn next_error(state: &SharedState) -> String {
         run(state, "SYST:ERR?").await.unwrap()
+    }
+
+    /// Behaves like firmware 1.7: a mode change is refused while the load is on, but a
+    /// setpoint is applied to whatever mode the device is in.
+    struct SimDevice {
+        state: SharedState,
+        status: std::sync::Mutex<alientek_el15::Status>,
+    }
+
+    impl SimDevice {
+        async fn attach(mode: Mode, load_on: bool) -> (SharedState, std::sync::Arc<Self>) {
+            let state = SharedState::default();
+            let status = alientek_el15::Status {
+                mode_byte: mode as u8,
+                load_on,
+                setpoint: 1.0,
+                ..Default::default()
+            };
+            let sim = std::sync::Arc::new(Self { state: state.clone(), status: status.into() });
+            state.set_link(Some(sim.clone())).await;
+            (state, sim)
+        }
+
+        fn now(&self) -> (Option<Mode>, f32, bool) {
+            let s = self.status.lock().unwrap();
+            (s.mode(), s.setpoint, s.load_on)
+        }
+    }
+
+    impl crate::state::Link for SimDevice {
+        fn send<'a>(&'a self, f: &'a [u8]) -> futures::future::BoxFuture<'a, bool> {
+            let mut s = self.status.lock().unwrap();
+            match f[3] {
+                0x03 if !s.load_on => s.mode_byte = f[5],
+                0x04 => s.setpoint = f32::from_le_bytes([f[5], f[6], f[7], f[8]]),
+                0x09 => s.load_on = f[5] & 4 != 0,
+                _ => {}
+            }
+            Box::pin(async { true })
+        }
+
+        fn poll(&self) -> futures::future::BoxFuture<'_, bool> {
+            let status = self.status.lock().unwrap().clone();
+            Box::pin(async move {
+                self.state.update_status(status).await;
+                true
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ohms_never_become_amps_while_the_load_is_on() {
+        // The second line leaves no time for a status packet between the commands.
+        for (load_on, line) in [(true, "SOUR:RES 10"), (false, "SOUR:CURR 1;INP ON;SOUR:RES 10")] {
+            let (state, sim) = SimDevice::attach(Mode::CC, load_on).await;
+            run(&state, line).await;
+            assert_eq!(sim.now(), (Some(Mode::CC), 1.0, true), "{line}");
+            assert_eq!(next_error(&state).await, CONFLICT);
+            assert_eq!(run(&state, "SOUR:FUNC?").await.unwrap(), "CURR");
+            assert_eq!(run(&state, "SOUR:RES?").await.unwrap(), "0.500000");
+
+            // Switched off, the same command works and the load may go on again.
+            run(&state, "INP OFF;SOUR:RES 10;INP ON").await;
+            assert_eq!(sim.now(), (Some(Mode::CR), 10.0, true), "{line}");
+            assert_eq!(next_error(&state).await, NO_ERROR);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_mode_change_is_not_assumed() {
+        let (state, sim) = SimDevice::attach(Mode::CC, true).await;
+        // Taking the new mode for granted here would let the setpoint through.
+        run(&state, "SOUR:FUNC RES;SOUR:RES 10").await;
+        assert_eq!(sim.now(), (Some(Mode::CC), 1.0, true));
+        assert_eq!(next_error(&state).await, CONFLICT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_setpoint_of_the_active_mode_changes_with_the_load_on() {
+        let (state, sim) = SimDevice::attach(Mode::CC, true).await;
+        run(&state, "SOUR:CURR 2").await;
+        assert_eq!(sim.now(), (Some(Mode::CC), 2.0, true));
+        assert_eq!(next_error(&state).await, NO_ERROR);
     }
 
     #[tokio::test]

@@ -825,6 +825,11 @@ impl AppState {
                         }
                     }
                     self.last_command_ok = st.warning.is_none();
+                    // The SCPI server answers queries and confirms mode changes from this.
+                    if self.device.is_some() {
+                        let (scpi_state, status) = (self.scpi_state.clone(), st.clone());
+                        tokio::spawn(async move { scpi_state.update_status(status).await; });
+                    }
                     self.last_status = Some(st);
                 }
                 DeviceEvent::FirmwareVersion(ver) => {

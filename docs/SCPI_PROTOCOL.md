@@ -49,8 +49,14 @@ it is corrected.
 | `-104,"Data type error"`         | Setpoint missing or not a number                               |
 | `-222,"Data out of range"`       | Setpoint outside CC 0–12 A, CV 0.1–60 V, CR 0.1–7500 Ω, CP 0–150 W |
 | `-224,"Illegal parameter value"` | Unknown mode in `SOUR:FUNC`                                    |
-| `-221,"Settings conflict"`       | `INP ON` after one of the errors above                         |
+| `-221,"Settings conflict"`       | The device did not change mode, or `INP ON` after a refused setting |
+| `-240,"Hardware error"`          | Writing the setpoint to the device failed                      |
 | `-350,"Queue overflow"`          | More errors than the queue holds                               |
+
+The device refuses a mode change while the load is on, but would apply the setpoint to its
+current mode: `SOUR:RES 10` during a CC test would draw 10 A. The server therefore sends a
+setpoint only after the device reports the matching mode. To change mode, send `INP OFF` first.
+The setpoint of the active mode can be changed with the load on.
 
 A valid setpoint or `SOUR:FUNC` with another mode allows `INP ON` again; `*CLS` only clears the
 queue. `INP OFF` always passes.

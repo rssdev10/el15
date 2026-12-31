@@ -159,5 +159,7 @@
   "update.failed": "no se pudo comprobar, ¿hay conexión a internet?",
   "update.auto": "Buscar actualizaciones automáticamente",
   "btn.check_updates": "Buscar actualizaciones",
-  "btn.download": "Descargar"
+  "btn.download": "Descargar",
+  "settings.scpi.failed": "El servidor no está en marcha",
+  "flash.close_warning": "Se está actualizando el firmware. Si cierra ahora, el dispositivo quedará sin firmware. Cierre la ventana otra vez para salir de todos modos."
 }

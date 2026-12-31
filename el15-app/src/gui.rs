@@ -25,6 +25,7 @@ use iced::{Background, Border, Color, Element, Font, Length, Size, Subscription,
 use iced::font::Family;
 use iced::window;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use futures::SinkExt;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, info, warn};
@@ -52,6 +53,9 @@ const SAMPLES_PREALLOC: usize = 8_192;
 pub const COLOR_VOLTAGE: Color = Color::from_rgb(0.20, 0.85, 0.35); // green
 pub const COLOR_CURRENT: Color = Color::from_rgb(0.95, 0.30, 0.30); // red
 pub const COLOR_POWER:   Color = Color::from_rgb(0.70, 0.40, 0.95); // purple
+/// Added to the time a burst of commands takes before polls go on.
+const POLL_PAUSE_SLACK: Duration = Duration::from_millis(300);
+
 const COLOR_LOAD_ON: Color = Color::from_rgb(0.20, 0.78, 0.35);
 const COLOR_LOAD_OFF: Color = Color::from_rgb(0.45, 0.45, 0.50);
 
@@ -88,6 +92,8 @@ pub fn run(args: Cli) -> Result<()> {
         size: Size::new(settings.window_width, settings.window_height),
         min_size: Some(Size::new(800.0, 600.0)),
         icon,
+        // `Message::CloseRequested` asks before closing during a firmware update.
+        exit_on_close_request: false,
         ..Default::default()
     };
 
@@ -138,6 +144,9 @@ pub enum Message {
     OpenFlashPage,
     CloseFlashPage,
     SelectFirmwareFile,
+    FirmwareFileSelected(String, Result<Arc<Firmware>, String>),
+    /// The window's close button.
+    CloseRequested,
     StartFlash,
     FlashEvent(FlashEvent),
     /// The final status byte, see `Flasher::flash`.
@@ -186,6 +195,8 @@ pub enum Message {
     ScpiPortChanged(String),
     ApplyScpiPort,
     ScpiServerStart,
+    /// The server ended by itself, e.g. because its port is in use.
+    ScpiServerFailed(String),
     // ---- DFU / Firmware ----
     DfuPollTick,
     DfuPollResult(UsbState),
@@ -228,6 +239,13 @@ pub struct AppState {
     selected_device: Option<DeviceChoice>,
     device: Option<Arc<Device>>,
     connecting: bool,
+    /// The user pressed Disconnect while connecting.
+    cancel_connect: bool,
+    /// A scan for any EL15 is running.
+    scanning: bool,
+    /// `devices` was used for a connection. The system forgets a device after that, so it
+    /// must be found again before the next connection.
+    devices_stale: bool,
     last_status: Option<Status>,
     samples: VecDeque<Sample>,
 
@@ -264,13 +282,15 @@ pub struct AppState {
     flash_done: bool,
     /// Stop was pressed once after erasing had begun; the next press stops.
     flash_stop_armed: bool,
+    /// The window was asked to close during an update; the next time it closes.
+    flash_close_armed: bool,
     flash_error: Option<String>,
     flash_cancel_flag: Option<Arc<AtomicBool>>,
 
-    /// Ticks to skip poll after sending a command.  Prevents concurrent BLE
+    /// No polls until then, after sending a command.  Prevents concurrent BLE
     /// writes (poll vs command) from racing on the same characteristic, which
     /// causes the device to silently ignore the command on some BLE stacks.
-    pause_poll_ticks: u8,
+    pause_polls_until: Option<std::time::Instant>,
 
     // ---- DFU detection (flash page) ----
     usb_state: UsbState,
@@ -284,6 +304,10 @@ pub struct AppState {
     // ---- SCPI server (GUI mode) ----
     scpi_state: ScpiSharedState,
     scpi_server_task: Option<tokio::task::JoinHandle<()>>,
+    /// Told to stop, but its port may still be in use for a moment.
+    scpi_stopping: Option<tokio::task::JoinHandle<()>>,
+    /// Why the server is not running although it is switched on.
+    scpi_error: Option<String>,
 
     // ---- Mode-switch guard ----
     /// When set, a mode-switch command is in-flight.  While active, status
@@ -293,6 +317,8 @@ pub struct AppState {
     pending_mode_switch: Option<(ModeKind, std::time::Instant)>,
     /// Connected, but no status packet has told us the device's state yet.
     sync_after_connect: bool,
+    /// The setpoint in the last status packet and its mode, to notice a change on the device.
+    device_setpoint: Option<(ModeKind, f32)>,
 
     // ---- BT watchdog / connection health ----
     /// Timestamp of the last received status packet. None until first packet or after disconnect.
@@ -355,6 +381,9 @@ impl AppState {
             selected_device: None,
             device: None,
             connecting: false,
+            cancel_connect: false,
+            scanning: true,
+            devices_stale: false,
             last_status: None,
             samples: VecDeque::with_capacity(SAMPLES_PREALLOC),
             setpoint_input: setpoint_default,
@@ -376,16 +405,20 @@ impl AppState {
             flash_progress: 0.0,
             flash_done: false,
             flash_stop_armed: false,
+            flash_close_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
-            pause_poll_ticks: 0,
+            pause_polls_until: None,
             usb_state: UsbState::NotConnected,
             flash_confirm: false,
             scpi_port_input: settings.scpi.port.to_string(),
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
+            scpi_stopping: None,
+            scpi_error: None,
             pending_mode_switch: None,
             sync_after_connect: false,
+            device_setpoint: None,
             last_data_time: None,
             handshake_sent_at: None,
             bt_healthy: false,
@@ -441,6 +474,7 @@ impl AppState {
     /// change while the load is on, so nothing meant for `mode` may go out before this.
     fn device_in_mode(&self, mode: ModeKind) -> bool {
         self.pending_mode_switch.is_none()
+            && !self.sync_after_connect
             && self.last_status.as_ref().and_then(Status::mode) == Some(mode.to_proto())
     }
 
@@ -462,6 +496,7 @@ impl AppState {
         self.setpoint_input = format_setpoint(mode, &self.settings.defaults);
         let _ = settings::save(&self.settings);
         let Some(dev) = self.device.clone() else { return Task::none() };
+        self.last_command_ok = true;
         self.pending_mode_switch = Some((mode, std::time::Instant::now()));
         let mut frames = vec![build_mode_cmd(mode.to_proto())];
         // CAP's discharge current never appears in the status packet, so it must be
@@ -469,7 +504,7 @@ impl AppState {
         if mode == ModeKind::CAP {
             frames.push(CMD_GET_CAP_CURRENT.to_vec());
         }
-        self.pause_poll_ticks = self.pause_ticks_for(frames.len());
+        self.pause_polls_for(frames.len());
         send_frames(dev, frames)
     }
 
@@ -486,8 +521,12 @@ impl AppState {
     /// Returns the setpoint frame to send when the device has just confirmed a mode.
     fn sync_mode(&mut self, st: &Status) -> ModeSync {
         let device_mode = st.mode().and_then(ModeKind::from_proto);
+        let knob = self.changed_on_device(st, device_mode);
+        // Until then `last_status` is from an earlier connection.
+        let first_after_connect = std::mem::take(&mut self.sync_after_connect);
+        let first = first_after_connect || self.last_status.is_none();
         // Leave a test that is open on the device alone, also before it is started.
-        if std::mem::take(&mut self.sync_after_connect)
+        if first_after_connect
             && !st.load_on
             && !st.mode().is_some_and(Mode::is_unreachable)
         {
@@ -501,9 +540,11 @@ impl AppState {
                 warn!("mode switch to {target:?} refused: the load is on");
             }
             if let Some(mode) = device_mode
-                && (pending.is_some() || mode != self.settings.last_mode || self.last_status.is_none())
+                && (pending.is_some() || mode != self.settings.last_mode || first)
             {
                 self.adopt_device_mode(mode, st);
+            } else if let Some(value) = knob {
+                self.follow_device_setpoint(value);
             }
             return ModeSync::Done;
         }
@@ -522,7 +563,39 @@ impl AppState {
                 self.adopt_device_mode(mode, st);
                 ModeSync::Done
             }
-            _ => ModeSync::Done,
+            _ => {
+                if let Some(value) = knob {
+                    self.follow_device_setpoint(value);
+                }
+                ModeSync::Done
+            }
+        }
+    }
+
+    /// The setpoint in `st`, if it is another one than in the packet before. Only a change
+    /// counts: after "Set" a packet may still carry the previous setpoint.
+    fn changed_on_device(&mut self, st: &Status, mode: Option<ModeKind>) -> Option<f32> {
+        let now = mode.filter(|_| st.setpoint_in_packet).map(|m| (m, st.setpoint));
+        let before = std::mem::replace(&mut self.device_setpoint, now);
+        match (before, now) {
+            (Some((m0, v0)), Some((m, v))) if m0 == m && v0 != v => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The setpoint of the selected mode was changed with the device's knob or by a SCPI
+    /// client. Text that the user is typing stays.
+    fn follow_device_setpoint(&mut self, value: f32) {
+        let mode = self.settings.last_mode;
+        if setpoint_frame(mode, value).is_none() {
+            return;
+        }
+        let stored = stored_setpoint(&self.settings, mode);
+        let untouched = self.setpoint_input == format_setpoint(mode, &self.settings.defaults)
+            || self.setpoint_input.parse::<f32>().ok().is_some_and(|v| Some(v) == stored);
+        store_setpoint(&mut self.settings, mode, value);
+        if untouched {
+            self.setpoint_input = format_setpoint(mode, &self.settings.defaults);
         }
     }
 
@@ -540,6 +613,7 @@ impl AppState {
             return Task::none();
         }
         info!("apply setpoint {value} for mode {mode:?}");
+        self.last_command_ok = true;
         store_setpoint(&mut self.settings, mode, value);
         let _ = settings::save(&self.settings);
         match (self.device.clone(), setpoint_frame(mode, value)) {
@@ -585,17 +659,18 @@ impl AppState {
         Some(frames)
     }
 
-    /// How many poll ticks to skip while a burst of `frames` commands is sent.
+    /// Hold the poll timer off while a burst of `frames` commands is sent.
     ///
-    /// A burst takes `(frames - 1) * INTER_COMMAND_GAP` to drain, and a poll
-    /// landing in the middle of it would be one more back-to-back write — the
-    /// very thing the gap exists to prevent. Scaled to the poll interval so a
-    /// fast poll rate does not resume early.
-    fn pause_ticks_for(&self, frames: usize) -> u8 {
-        let burst_ms = frames.saturating_sub(1) as u64 * INTER_COMMAND_GAP.as_millis() as u64;
-        let interval = self.settings.poll_interval_ms.max(1);
-        // +1 so at least one tick is always skipped, and one more for slack.
-        (burst_ms.div_ceil(interval) + 2).min(u8::MAX as u64) as u8
+    /// A burst takes `(frames - 1) * INTER_COMMAND_GAP` to drain, and a poll landing in the
+    /// middle of it would delay it. By time, not by ticks: at a slow poll rate a few skipped
+    /// ticks look like a lost link.
+    fn pause_polls_for(&mut self, frames: usize) {
+        let burst = INTER_COMMAND_GAP * frames.saturating_sub(1) as u32;
+        self.pause_polls_until = Some(std::time::Instant::now() + burst + POLL_PAUSE_SLACK);
+    }
+
+    fn polls_paused(&self) -> bool {
+        self.pause_polls_until.is_some_and(|t| std::time::Instant::now() < t)
     }
 
     /// Upper bound on the shared sample buffer at the current poll rate.
@@ -661,7 +736,7 @@ impl AppState {
                         self.last_command_ok = false;
                         // Next status packet will set the real mode from device.
                     } else if elapsed > Duration::from_millis(1500)
-                        && self.pause_poll_ticks == 0
+                        && !self.polls_paused()
                     {
                         // The device hasn't confirmed the mode yet and the initial
                         // write window has passed.  Re-send the mode command every
@@ -676,13 +751,12 @@ impl AppState {
                         {
                             info!("retrying mode switch to {:?} (elapsed {}ms)", target, secs);
                             let frames = vec![build_mode_cmd(target.to_proto())];
-                            self.pause_poll_ticks = self.pause_ticks_for(frames.len());
+                            self.pause_polls_for(frames.len());
                             return send_frames(dev, frames);
                         }
                     }
                 }
-                if self.pause_poll_ticks > 0 {
-                    self.pause_poll_ticks -= 1;
+                if self.polls_paused() {
                     return Task::none();
                 }
                 if let Some(dev) = self.device.clone() {
@@ -736,11 +810,15 @@ impl AppState {
                 }
             }
             Message::Scan => {
+                if self.scanning { return Task::none(); }
                 info!("user requested scan");
+                self.scanning = true;
                 return Task::perform(perform_scan(), Message::ScanResult);
             }
             Message::QuickScanResult(Some(info)) => {
                 info!("quick-scan found known device {}", info.id);
+                self.scanning = false;
+                self.devices_stale = false;
                 let choice = DeviceChoice { id: info.id.clone(), label: info.display_label() };
                 self.selected_device = Some(choice);
                 self.devices = vec![info];
@@ -753,6 +831,16 @@ impl AppState {
             }
             Message::ScanResult(list) => {
                 info!("scan -> {} EL15 devices", list.len());
+                self.scanning = false;
+                // A connected EL15 cannot be found, but it must stay in the list.
+                let mut list = list;
+                let current = self.selected_device.as_ref().filter(|_| self.device.is_some());
+                if let Some(cur) = current.and_then(|c| self.devices.iter().find(|d| d.id == c.id))
+                    && !list.iter().any(|d| d.id == cur.id)
+                {
+                    list.push(cur.clone());
+                }
+                self.devices_stale = self.device.is_some();
                 if let Some(want) = &self.settings.last_device_id
                     && let Some(d) = list.iter().find(|d| &d.id == want)
                 {
@@ -796,14 +884,22 @@ impl AppState {
                     warn!("connect: no device selected");
                     return Task::none();
                 };
-                let Some(info) = self.devices.iter().find(|d| d.id == picked.id).cloned() else {
-                    warn!("connect: selected device no longer in scan list");
-                    return Task::none();
-                };
+                let id = picked.id.clone();
+                let fresh = self.devices.iter().find(|d| d.id == id && !self.devices_stale).cloned();
+                self.devices_stale = true;
+                self.cancel_connect = false;
                 self.connecting = true;
                 let tx = GLOBAL_TX.get().cloned();
                 return Task::perform(
                     async move {
+                        let info = match fresh {
+                            Some(info) => info,
+                            None => match scan_for_device(&id, Duration::from_secs(8)).await {
+                                Ok(Some(info)) => info,
+                                Ok(None) => return Message::ConnectFailed("device not found".into()),
+                                Err(e) => return Message::ConnectFailed(e.to_string()),
+                            },
+                        };
                         match Device::connect(&info).await {
                             Ok((dev, mut events)) => {
                                 let dev = Arc::new(dev);
@@ -829,8 +925,19 @@ impl AppState {
             Message::Connected(id) => {
                 info!("connected to {id}");
                 self.connecting = false;
+                if std::mem::take(&mut self.cancel_connect) {
+                    let parked = CONNECTED_DEVICE.get().and_then(|d| d.lock().unwrap().take());
+                    return parked.map_or_else(Task::none, close_link);
+                }
                 self.reconnect_pending = false;
+                self.last_command_ok = true;
                 self.link += 1;
+                // Until the first packet the screen keeps the readings from before the link
+                // was lost, unless they are of another device.
+                if self.settings.last_device_id.as_ref() != Some(&id) {
+                    self.last_status = None;
+                }
+                self.device_setpoint = None;
                 self.settings.last_device_id = Some(id);
                 let _ = settings::save(&self.settings);
                 self.last_data_time = Some(std::time::Instant::now());
@@ -842,13 +949,12 @@ impl AppState {
                     let d_scpi = d.clone();
                     tokio::spawn(async move { scpi_state.set_device(Some(d_scpi)).await; });
                     // Pause the poll timer so it does not delay the init frames.
-                    self.pause_poll_ticks = 5;
+                    self.pause_polls_until = Some(std::time::Instant::now() + Duration::from_secs(1));
                     // The first status packet decides what happens next: with the load
                     // off our mode and setpoint are sent, with the load on the device's
                     // are taken over and nothing is sent (see `sync_mode`).
                     self.sync_after_connect = true;
                     self.pending_mode_switch = None;
-                    self.last_status = None;
                     // Re-send init handshake now that the event-forwarding chain is
                     // fully established.  The first init inside the connect task may
                     // race with the subscription setup on some BLE stacks, causing
@@ -871,6 +977,9 @@ impl AppState {
             Message::ConnectFailed(e) => {
                 warn!("connect failed: {e}");
                 self.connecting = false;
+                if std::mem::take(&mut self.cancel_connect) {
+                    return self.update(Message::Disconnected);
+                }
                 self.last_command_ok = false;
                 if self.reconnect_pending {
                     return self.update(Message::TriggerReconnect);
@@ -891,6 +1000,9 @@ impl AppState {
                 if let Some(dev) = self.device.take() {
                     return close_link(dev);
                 }
+                // `Connected` or `ConnectFailed` finishes this.
+                self.cancel_connect = self.connecting;
+                return self.update(Message::Disconnected);
             }
             Message::Disconnected => {
                 // The old link is closed; do not touch one opened in the meantime.
@@ -898,7 +1010,11 @@ impl AppState {
                     return Task::none();
                 }
                 info!("disconnected");
-                self.last_status = None;
+                // While looking for the device again, the last readings stay: it keeps its
+                // load on, so the screen must not say that it is off.
+                if !self.reconnect_pending {
+                    self.last_status = None;
+                }
                 // Keep firmware_version so it remains visible while reconnecting.
                 // It will be refreshed by the next successful handshake.
                 self.last_data_time = None;
@@ -906,10 +1022,16 @@ impl AppState {
                 self.handshake_sent_at = None;
                 self.pending_mode_switch = None;
                 let scpi_state = self.scpi_state.clone();
-                tokio::spawn(async move { scpi_state.set_device(None).await; });
-                if self.reconnect_pending {
-                    return self.update(Message::TriggerReconnect);
-                }
+                let clear_scpi = Task::perform(
+                    async move { scpi_state.set_device(None).await },
+                    |()| Message::Noop,
+                );
+                let next = if self.reconnect_pending {
+                    self.update(Message::TriggerReconnect)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([clear_scpi, next]);
             }
             Message::DeviceEvent(ev) => match ev {
                 DeviceEvent::Status(st) => {
@@ -948,7 +1070,6 @@ impl AppState {
                     // While connecting, wait for `Connected`: it starts the sync, and the
                     // saved mode must survive until then.
                     let sync = if self.connecting { ModeSync::Done } else { self.sync_mode(&st) };
-                    self.last_command_ok = st.warning.is_none();
                     // The SCPI server answers queries and confirms mode changes from this.
                     if self.device.is_some() {
                         let (scpi_state, status) = (self.scpi_state.clone(), st.clone());
@@ -990,6 +1111,9 @@ impl AppState {
             Message::ApplySetpoint => {
                 let mode = self.settings.last_mode;
                 let Ok(value) = self.setpoint_input.parse::<f32>() else { return Task::none() };
+                if !is_setpoint_valid(&self.setpoint_input, mode) {
+                    return Task::none();
+                }
                 // Check for drastic change when load is ON
                 let load_on = self.last_status.as_ref().map(|s| s.load_on).unwrap_or(false);
                 if load_on
@@ -1024,16 +1148,11 @@ impl AppState {
                     } else {
                         vec![CMD_LOAD_OFF.to_vec()]
                     };
+                    self.last_command_ok = true;
                     // Pause polls so the burst doesn't race one on the same
                     // characteristic (same as SetMode).
-                    self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send_sequence(&frames).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
+                    self.pause_polls_for(frames.len());
+                    return send_frames(dev, frames);
                 }
             }
             Message::ChangeTheme(th) => {
@@ -1074,18 +1193,33 @@ impl AppState {
                 }
             }
             Message::SelectFirmwareFile => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Firmware", &["atk"])
-                    .set_title(t!("btn.select_firmware").to_string())
-                    .pick_file()
-                {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let firmware = crate::flash::load(&path).map(Arc::new).map_err(|e| format!("{e:#}"));
-                    self.flash_file = Some((name, firmware));
-                    self.flash_error = None;
-                    self.flash_event = None;
-                    self.flash_progress = 0.0;
-                    self.flash_done = false;
+                let title = t!("btn.select_firmware").to_string();
+                // Not the blocking dialog: polls and Load OFF must go on while it is open.
+                return Task::perform(
+                    async move {
+                        let dialog = rfd::AsyncFileDialog::new().add_filter("Firmware", &["atk"]).set_title(title);
+                        let Some(file) = dialog.pick_file().await else { return Message::Noop };
+                        let firmware = crate::flash::load(file.path()).map(Arc::new).map_err(|e| format!("{e:#}"));
+                        Message::FirmwareFileSelected(file.file_name(), firmware)
+                    },
+                    |m| m,
+                );
+            }
+            Message::FirmwareFileSelected(name, firmware) => {
+                if self.flashing { return Task::none(); }
+                // The question on screen was about another file.
+                self.flash_confirm = false;
+                self.flash_file = Some((name, firmware));
+                self.flash_error = None;
+                self.flash_event = None;
+                self.flash_progress = 0.0;
+                self.flash_done = false;
+            }
+            Message::CloseRequested => {
+                if self.flashing && !self.flash_close_armed {
+                    self.flash_close_armed = true;
+                } else {
+                    return iced::exit();
                 }
             }
             Message::StartFlash => {
@@ -1102,6 +1236,7 @@ impl AppState {
                 self.flash_progress = 0.0;
                 self.flash_done = false;
                 self.flash_stop_armed = false;
+                self.flash_close_armed = false;
                 self.flash_error = None;
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.flash_cancel_flag = Some(Arc::clone(&cancel));
@@ -1151,6 +1286,7 @@ impl AppState {
                 self.flashing = false;
                 self.flash_cancel_flag = None;
                 self.flash_stop_armed = false;
+                self.flash_close_armed = false;
                 match res {
                     Ok(status) => {
                         info!("flash complete, final status {status:?}");
@@ -1218,7 +1354,7 @@ impl AppState {
                 self.settings.scpi.enabled = !self.settings.scpi.enabled;
                 let _ = settings::save(&self.settings);
                 if self.settings.scpi.enabled {
-                    self.start_scpi_server();
+                    return self.start_scpi_server();
                 } else {
                     self.stop_scpi_server();
                 }
@@ -1234,19 +1370,23 @@ impl AppState {
                 if let Ok(port) = self.scpi_port_input.trim().parse::<u16>()
                     && port > 0
                 {
-                    let was_running = self.scpi_server_task.is_some();
                     self.stop_scpi_server();
                     self.settings.scpi.port = port;
                     let _ = settings::save(&self.settings);
-                    if was_running {
-                        self.start_scpi_server();
+                    if self.settings.scpi.enabled {
+                        return self.start_scpi_server();
                     }
                 }
             }
             Message::ScpiServerStart => {
                 if self.settings.scpi.enabled {
-                    self.start_scpi_server();
+                    return self.start_scpi_server();
                 }
+            }
+            Message::ScpiServerFailed(e) => {
+                warn!("SCPI server stopped: {e}");
+                self.scpi_server_task = None;
+                self.scpi_error = Some(e);
             }
             Message::DfuPollTick => {
                 return check_dfu_task();
@@ -1395,8 +1535,7 @@ impl AppState {
                 let Ok(amps) = self.settings.cap.current_input.parse::<f32>() else {
                     return Task::none();
                 };
-                let amps = amps.clamp(0.0, CAP_CURRENT_MAX_A);
-                // NaN survives the clamp; the builder refuses it.
+                // Refused, not clamped: 50 must not become 12 A.
                 let Some(cap_frame) = cap_current_frame(amps) else {
                     return Task::none();
                 };
@@ -1406,14 +1545,8 @@ impl AppState {
                     // Write, then read straight back: the device quantises to
                     // milliamps, so the stored value is the truth.
                     let frames = vec![cap_frame, CMD_GET_CAP_CURRENT.to_vec()];
-                    self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send_sequence(&frames).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
+                    self.pause_polls_for(frames.len());
+                    return send_frames(dev, frames);
                 }
             }
             Message::CapRecordClear => {
@@ -1461,14 +1594,8 @@ impl AppState {
                     // Paced: sent back-to-back, the load command is dropped and
                     // the test never starts until the button is pressed again.
                     let frames = vec![build_mode_cmd(Mode::DCR), CMD_LOAD_ON.to_vec()];
-                    self.pause_poll_ticks = self.pause_ticks_for(frames.len());
-                    return Task::perform(
-                        async move {
-                            let _ = dev.send_sequence(&frames).await;
-                            Message::Noop
-                        },
-                        |m| m,
-                    );
+                    self.pause_polls_for(frames.len());
+                    return send_frames(dev, frames);
                 }
             }
             Message::ConfirmApply => {
@@ -1513,6 +1640,7 @@ impl AppState {
                 self.reconnect_scanning = false;
                 if !self.reconnect_pending { return Task::none(); }
                 info!("auto-reconnect: found device {}", info.id);
+                self.devices_stale = false;
                 self.devices = vec![info.clone()];
                 self.selected_device = Some(DeviceChoice {
                     id: info.id.clone(),
@@ -1537,7 +1665,8 @@ impl AppState {
         } else {
             Subscription::none()
         };
-        Subscription::batch([tick, events, win_resize, dfu_poll])
+        let close = window::close_requests().map(|_| Message::CloseRequested);
+        Subscription::batch([tick, events, win_resize, dfu_poll, close])
     }
 
     fn subscribe_to_events(&self) -> Subscription<Message> {
@@ -1548,7 +1677,8 @@ impl AppState {
                     .and_then(|cell| cell.lock().unwrap().take());
                 if let Some(mut rx) = rx_opt {
                     while let Some(ev) = rx.recv().await {
-                        if output.try_send(Message::DeviceEvent(ev)).is_err() {
+                        // Wait when the GUI is busy; giving up would leave it without data for good.
+                        if output.send(Message::DeviceEvent(ev)).await.is_err() {
                             break;
                         }
                     }
@@ -1560,25 +1690,31 @@ impl AppState {
 
     // ---- SCPI server management (GUI mode) ----------------------------------
 
-    fn start_scpi_server(&mut self) {
+    fn start_scpi_server(&mut self) -> Task<Message> {
         self.stop_scpi_server();
-        let bind: std::net::SocketAddr = format!("0.0.0.0:{}", self.settings.scpi.port)
-            .parse()
-            .unwrap_or_else(|_| "0.0.0.0:5555".parse().unwrap());
+        let stopping = self.scpi_stopping.take();
+        let bind = std::net::SocketAddr::from(([0, 0, 0, 0], self.settings.scpi.port));
         let state = self.scpi_state.clone();
-        let handle = tokio::spawn(async move {
-            let server = ScpiServer::new(state, ScpiServerConfig { bind });
-            if let Err(e) = server.run().await {
-                warn!("SCPI server stopped: {e}");
+        let (tx, ended) = tokio::sync::oneshot::channel();
+        self.scpi_server_task = Some(tokio::spawn(async move {
+            // The previous server must have released its port.
+            if let Some(old) = stopping {
+                let _ = old.await;
             }
-        });
-        self.scpi_server_task = Some(handle);
+            if let Err(e) = ScpiServer::new(state, ScpiServerConfig { bind }).run().await {
+                let _ = tx.send(e.to_string());
+            }
+        }));
         info!("SCPI server started on port {}", self.settings.scpi.port);
+        // When the server is stopped, `tx` is dropped without a message.
+        Task::perform(ended, |e| e.map_or(Message::Noop, Message::ScpiServerFailed))
     }
 
     fn stop_scpi_server(&mut self) {
+        self.scpi_error = None;
         if let Some(handle) = self.scpi_server_task.take() {
             handle.abort();
+            self.scpi_stopping = Some(handle);
             info!("SCPI server stopped");
         }
     }
@@ -1606,7 +1742,7 @@ impl AppState {
             t!("label.connected").to_string()
         } else if self.reconnect_pending {
             t!("label.reconnecting").to_string()
-        } else if self.settings.auto_connect && self.devices.is_empty() {
+        } else if self.scanning {
             t!("label.searching").to_string()
         } else {
             t!("label.disconnected").to_string()
@@ -1617,7 +1753,7 @@ impl AppState {
             Color::from_rgb(0.90, 0.50, 0.10) // orange — no data / probing
         } else if connected {
             COLOR_LOAD_ON
-        } else if self.reconnect_pending || (self.settings.auto_connect && self.devices.is_empty()) {
+        } else if self.reconnect_pending || self.scanning {
             Color::from_rgb(0.85, 0.75, 0.10)
         } else {
             COLOR_LOAD_OFF
@@ -1932,13 +2068,16 @@ impl AppState {
         )
         .placeholder(t!("label.no_devices").to_string());
 
+        // Disconnect also stops connecting and the search for a lost device.
         let connect_btn = {
-            let label = if connected { t!("btn.disconnect").to_string() } else { t!("btn.connect").to_string() };
-            let mut b = button(text(label).size(12)).padding([4, 10]);
-            if !self.connecting {
-                b = b.on_press(if connected { Message::Disconnect } else { Message::Connect });
-            }
-            b
+            let active = connected || self.connecting || self.reconnect_pending;
+            let label = if active { t!("btn.disconnect") } else { t!("btn.connect") };
+            let press = if active {
+                (!self.cancel_connect).then_some(Message::Disconnect)
+            } else {
+                self.selected_device.is_some().then_some(Message::Connect)
+            };
+            button(text(label).size(12)).padding([4, 10]).on_press_maybe(press)
         };
         let conn_badge_label = if connected { t!("label.connected").to_string() } else { t!("label.disconnected").to_string() };
         let conn_status = badge(
@@ -1950,7 +2089,7 @@ impl AppState {
             row![
                 text(format!("{}:", t!("label.bluetooth"))).size(12),
                 device_picker,
-                button(text(t!("btn.scan")).size(12)).padding([4, 10]).on_press(Message::Scan),
+                button(text(t!("btn.scan")).size(12)).padding([4, 10]).on_press_maybe((!self.scanning).then_some(Message::Scan)),
                 connect_btn,
                 Space::new().width(12.0),
                 conn_status,
@@ -1974,7 +2113,7 @@ impl AppState {
 
         // BT health warning: no telemetry is arriving, or the link is lost and the
         // readings on screen are old.
-        let bt_warning: Option<Element<'_, Message>> = if (connected && !self.bt_healthy) || (!connected && self.reconnect_pending) {
+        let bt_warning: Option<Element<'_, Message>> = if (connected && !self.bt_healthy) || (!connected && self.reconnect_pending && self.last_status.is_some()) {
             let msg = if self.reconnect_pending || self.handshake_sent_at.is_some() {
                 t!("warn.bt_reconnecting").to_string()
             } else {
@@ -2495,7 +2634,9 @@ impl AppState {
         };
 
         let progress = self.flash_progress;
-        let status_text: Element<'_, Message> = if self.flashing && self.flash_stop_armed {
+        let status_text: Element<'_, Message> = if self.flashing && self.flash_close_armed {
+            text(t!("flash.close_warning")).size(13).color(red).into()
+        } else if self.flashing && self.flash_stop_armed {
             text(t!("flash.stop_warning")).size(13).color(red).into()
         } else if self.flashing {
             let stage = match self.flash_event {
@@ -2674,6 +2815,9 @@ impl AppState {
                     Space::new().width(12.0),
                     scpi_port_input,
                 ].align_y(iced::Alignment::Center),
+                self.scpi_error.as_ref().map(|e| {
+                    text(format!("{}: {e}", t!("settings.scpi.failed"))).size(12).color(COLOR_CURRENT)
+                }),
             ]
             .spacing(8),
         )
@@ -3220,6 +3364,9 @@ mod tests {
             selected_device: None,
             device: None,
             connecting: false,
+            cancel_connect: false,
+            scanning: false,
+            devices_stale: false,
             last_status: None,
             samples: VecDeque::with_capacity(SAMPLES_PREALLOC),
             setpoint_input: setpoint_default,
@@ -3243,16 +3390,20 @@ mod tests {
             flash_progress: 0.0,
             flash_done: false,
             flash_stop_armed: false,
+            flash_close_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
-            pause_poll_ticks: 0,
+            pause_polls_until: None,
             usb_state: UsbState::NotConnected,
             flash_confirm: false,
             scpi_port_input: "5555".to_string(),
             scpi_state: ScpiSharedState::default(),
             scpi_server_task: None,
+            scpi_stopping: None,
+            scpi_error: None,
             pending_mode_switch: None,
             sync_after_connect: false,
+            device_setpoint: None,
             last_data_time: None,
             handshake_sent_at: None,
             bt_healthy: false,
@@ -3297,6 +3448,128 @@ mod tests {
         assert!(!state.settings.check_updates && state.update_check == UpdateCheck::NotYet);
         let _ = state.update(Message::CheckUpdates);
         assert_eq!(state.update_check, UpdateCheck::Running);
+    }
+
+    fn sees(state: &AppState, label: &str) -> bool {
+        iced_test::simulator(state.view()).find(label).is_ok()
+    }
+
+    /// The device keeps its load on when the link breaks.
+    #[test]
+    fn a_lost_link_does_not_show_the_load_as_off() {
+        let mut state = test_state();
+        state.last_status = Some(status(Mode::CC, 1.0, true));
+        state.reconnect_pending = true;
+        let _ = state.update(Message::Disconnected);
+        assert!(state.last_status.as_ref().is_some_and(|s| s.load_on));
+        assert!(sees(&state, "LOAD: ON"));
+        // The user gives up: nothing is known any more.
+        let _ = state.update(Message::Disconnect);
+        assert!(state.last_status.is_none() && !state.reconnect_pending);
+    }
+
+    #[test]
+    fn connecting_and_reconnecting_can_be_stopped() {
+        let mut state = test_state();
+        assert!(sees(&state, "Connect") && !sees(&state, "Disconnect"));
+        state.reconnect_pending = true;
+        assert!(sees(&state, "Disconnect") && !sees(&state, "Connect"));
+
+        // Stopped in the middle of an attempt: its failure must not start the next one.
+        state.connecting = true;
+        let _ = state.update(Message::Disconnect);
+        assert!(state.cancel_connect && !state.reconnect_pending);
+        let _ = state.update(Message::ConnectFailed("x".into()));
+        assert!(!state.connecting && !state.cancel_connect && !state.reconnect_scanning);
+        assert!(state.last_command_ok, "stopping is not an error");
+        // ... and its success is taken back.
+        state.connecting = true;
+        let _ = state.update(Message::Disconnect);
+        let _ = state.update(Message::Connected("id".into()));
+        assert!(state.device.is_none() && !state.connecting && state.settings.last_device_id.is_none());
+    }
+
+    #[test]
+    fn searching_is_shown_only_during_a_scan() {
+        let mut state = test_state();
+        let _ = state.update(Message::Scan);
+        assert!(sees(&state, "Bluetooth: Searching…"));
+        let _ = state.update(Message::ScanResult(vec![]));
+        assert!(!sees(&state, "Bluetooth: Searching…"));
+    }
+
+    #[test]
+    fn a_failed_command_stays_visible_until_the_next_one() {
+        let mut state = test_state();
+        state.last_command_ok = false;
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, false))));
+        assert!(sees(&state, "ERR"));
+        state.setpoint_input = "1.0".into();
+        let _ = state.update(Message::ApplySetpoint);
+        assert!(state.last_command_ok);
+    }
+
+    #[test]
+    fn the_setpoint_follows_the_devices_knob() {
+        for load_on in [false, true] {
+            let mut state = test_state();
+            let packet = |state: &mut AppState, setpoint| {
+                let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, setpoint, load_on))));
+            };
+            packet(&mut state, 2.0);
+            state.setpoint_input = "5".into();
+            let _ = state.apply_setpoint();
+            // Sent before the device took 5 A over.
+            packet(&mut state, 2.0);
+            assert_eq!((state.setpoint_input.as_str(), state.settings.defaults.cc_amps), ("5", 5.0));
+            packet(&mut state, 5.0);
+            packet(&mut state, 0.5);
+            assert_eq!((state.setpoint_input.as_str(), state.settings.defaults.cc_amps), ("0.500", 0.5));
+            // Text being typed is not replaced.
+            state.setpoint_input = "0.7".into();
+            packet(&mut state, 0.6);
+            assert_eq!((state.setpoint_input.as_str(), state.settings.defaults.cc_amps), ("0.7", 0.6));
+        }
+    }
+
+    #[test]
+    fn a_mode_change_is_not_taken_for_the_knob() {
+        let mut state = test_state();
+        state.settings.defaults.cc_amps = 3.0;
+        state.device_setpoint = Some((ModeKind::CV, 7.0));
+        state.pending_mode_switch = Some((ModeKind::CC, std::time::Instant::now()));
+        assert!(matches!(state.sync_mode(&status(Mode::CC, 1.0, false)), ModeSync::Send(_)));
+        assert_eq!(state.settings.defaults.cc_amps, 3.0);
+    }
+
+    #[test]
+    fn closing_the_window_during_an_update_asks_first() {
+        let mut state = test_state();
+        state.show_flash_page = true;
+        state.flashing = true;
+        let _ = state.update(Message::CloseRequested);
+        assert!(state.flash_close_armed);
+        assert!(sees(&state, &t!("flash.close_warning")));
+    }
+
+    #[tokio::test]
+    async fn a_scpi_server_that_cannot_start_is_reported() {
+        let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let mut state = test_state();
+        state.settings.scpi.enabled = true;
+        state.settings.scpi.port = taken.local_addr().unwrap().port();
+        let mut messages = iced_test::runtime::task::into_stream(state.start_scpi_server()).unwrap();
+        let Some(iced_test::runtime::Action::Output(msg)) = messages.next().await else { panic!("no message") };
+        let _ = state.update(msg);
+        assert!(state.scpi_error.is_some() && state.scpi_server_task.is_none());
+
+        // Restarting on the port of a server that is just being stopped works.
+        drop(taken);
+        let _task = state.start_scpi_server();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut messages = iced_test::runtime::task::into_stream(state.start_scpi_server()).unwrap();
+        let failed = tokio::time::timeout(Duration::from_millis(300), messages.next()).await;
+        assert!(failed.is_err() && state.scpi_error.is_none(), "still running");
     }
 
     #[test]
@@ -3632,20 +3905,16 @@ mod tests {
     /// The CAP discharge current is the one CAP parameter the protocol can
     /// write, so the input must normalise and clamp to the device's range.
     #[test]
-    fn cap_current_is_normalised_and_clamped_on_apply() {
+    fn cap_current_is_normalised_and_never_replaced_on_apply() {
         let mut state = test_state();
-
         state.settings.cap.current_input = "2.5".to_string();
         let _ = state.update(Message::ApplyCapCurrent);
         assert_eq!(state.settings.cap.current_input, "2.500");
-
-        state.settings.cap.current_input = "99".to_string();
-        let _ = state.update(Message::ApplyCapCurrent);
-        assert_eq!(state.settings.cap.current_input, "12.000");
-
-        state.settings.cap.current_input = "-3".to_string();
-        let _ = state.update(Message::ApplyCapCurrent);
-        assert_eq!(state.settings.cap.current_input, "0.000");
+        for bad in ["99", "-3", "nan"] {
+            state.settings.cap.current_input = bad.to_string();
+            let _ = state.update(Message::ApplyCapCurrent);
+            assert_eq!(state.settings.cap.current_input, bad);
+        }
     }
 
     #[test]
@@ -3935,6 +4204,7 @@ mod tests {
             let mut s = in_mode(ModeKind::CC, false);
             s.show_settings = true;
             s.update_check = UpdateCheck::Failed;
+            s.scpi_error = Some("Address already in use (os error 48)".into());
             screens.push(("settings_offline_min", min, s));
             for (name, size, mode) in [
                 ("update", normal, Mode::CC),
@@ -3955,6 +4225,11 @@ mod tests {
             s.flash_stop_armed = true;
             s.flash_progress = 0.4;
             screens.push(("flash_stop_min", min, s));
+            let mut s = in_mode(ModeKind::CC, false);
+            s.show_flash_page = true;
+            s.flashing = true;
+            s.flash_close_armed = true;
+            screens.push(("flash_close_min", min, s));
             let mut s = in_mode(ModeKind::CC, false);
             s.usb_state = dfu_device(0x14);
             s.flash_file = Some(("atk_el15_v1.7.atk".into(), Ok(firmware())));
@@ -4022,22 +4297,15 @@ mod tests {
     /// otherwise a poll lands in the middle of it and becomes the very
     /// back-to-back write the inter-command gap exists to avoid.
     #[test]
-    fn poll_pause_covers_the_whole_burst() {
+    fn poll_pause_covers_the_whole_burst_but_not_much_more() {
         let mut state = test_state();
-        let gap_ms = INTER_COMMAND_GAP.as_millis() as u64;
-
-        for interval in [50_u64, 100, 200, 500, 1000] {
-            state.settings.poll_interval_ms = interval;
-            for frames in 1..=4_usize {
-                let ticks = state.pause_ticks_for(frames) as u64;
-                let burst_ms = (frames as u64 - 1) * gap_ms;
-                assert!(
-                    ticks * interval >= burst_ms,
-                    "interval {interval}ms, {frames} frames: paused {}ms < burst {burst_ms}ms",
-                    ticks * interval
-                );
-                assert!(ticks >= 1, "must always skip at least one poll");
-            }
+        for frames in 1..=4_usize {
+            state.pause_polls_for(frames);
+            assert!(state.polls_paused());
+            let left = state.pause_polls_until.unwrap() - std::time::Instant::now();
+            assert!(left >= INTER_COMMAND_GAP * (frames as u32 - 1), "{frames} frames: {left:?}");
+            // At any poll rate: the watchdog takes 5 s of silence for a lost link.
+            assert!(left < Duration::from_secs(1), "{frames} frames: {left:?}");
         }
     }
 

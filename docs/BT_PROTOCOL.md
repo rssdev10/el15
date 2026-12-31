@@ -128,7 +128,7 @@ Implementation: `Device::init_handshake()`.
 | Status | Meaning                                      |
 | ------ | -------------------------------------------- |
 | 0x00   | Success                                      |
-| 0x01   | Refused: mode change while the load is on, a mode that cannot be selected, or a name the Bluetooth module rejected † |
+| 0x01   | Refused: mode change while the load is on (measured); a mode that cannot be selected, or a name the Bluetooth module rejected † |
 | 0x02   | First byte is not `AF` †                     |
 | 0x03   | Not a `07 03` command, or opcode `00`        |
 | 0x04   | Wrong payload length                         |
@@ -224,8 +224,13 @@ The payload is a set of bits, and every command sets all of them †:
 | CR        | 0x11 | Constant resistance              |
 | CP        | 0x19 | Constant power                   |
 
-Only CC, CV, CR, CP, CAP and DCR can be selected; the other modes are only reported. A mode change
-is refused (status `01`) while the load is on. †
+Only CC, CV, CR, CP, CAP and DCR can be selected; the other modes are only reported. †
+
+A mode change is refused while the load is on. Measured on HW:2.0 / SW:1.7 in CC at 0.1 A: a request
+for CR was answered with `DF 07 03 03 01 01 12` and the device stayed in CC.
+
+The device keeps its mode, setpoint and load state across a disconnect. After reconnecting, load off
+works right after the handshake; mode and setpoint need not be sent again (measured, same test).
 
 ### Set setpoint
 
@@ -337,7 +342,7 @@ Acknowledgement status byte (`DF 07 03 <cmd> 01 <status>`):
 | Status | Meaning                                  |
 | ------ | ---------------------------------------- |
 | `0x00` | accepted                                 |
-| `0x01` | refused †                                |
+| `0x01` | refused                                  |
 | `0x03` | invalid command                          |
 | `0x04` | command exists, wrong payload length     |
 | `0x05` | unknown command                          |

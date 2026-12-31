@@ -3,7 +3,7 @@
 
 use alientek_el15::{build_mode_cmd, build_set_setpoint_cmd, Mode, CMD_LOAD_OFF, CMD_LOAD_ON};
 
-use crate::state::SharedState;
+use crate::state::{Refused, ScpiError, SharedState};
 
 const IDN: &str = "RIGOL TECHNOLOGIES,DL3021A,EL15-BRIDGE,01.00";
 
@@ -59,10 +59,13 @@ async fn handle(state: &SharedState, head: &str, args: &str, is_query: bool) -> 
         // -------- Common (IEEE 488.2) --------
         "*IDN" if is_query => Some(IDN.to_string()),
         "*RST" => None,
-        "*CLS" => None,
+        "*CLS" => {
+            state.clear_errors().await;
+            None
+        }
         "*OPC" if is_query => Some("1".to_string()),
         "*OPC" => None,
-        "SYST:ERR" | "SYSTEM:ERROR" if is_query => Some("0,\"No error\"".to_string()),
+        "SYST:ERR" | "SYSTEM:ERROR" if is_query => Some(state.pop_error().await.to_string()),
         "SYST:VERS" | "SYSTEM:VERSION" if is_query => Some("1999.0".to_string()),
 
         // -------- Function / mode --------
@@ -72,9 +75,15 @@ async fn handle(state: &SharedState, head: &str, args: &str, is_query: bool) -> 
                 let m = state.snapshot().await.last_mode;
                 Some(scpi_func(m).to_string())
             } else if let Some(mode) = parse_mode(args) {
+                // Choosing the mode again does not correct its refused setpoint.
+                if state.refused().await != Some(Refused::Setpoint(mode)) {
+                    state.set_refused(None).await;
+                }
                 send_mode(state, mode).await;
                 None
             } else {
+                state.push_error(ScpiError::ILLEGAL_PARAMETER).await;
+                state.set_refused(Some(Refused::Function)).await;
                 None
             }
         }
@@ -101,6 +110,12 @@ async fn handle(state: &SharedState, head: &str, args: &str, is_query: bool) -> 
                 Some(if on { "1".into() } else { "0".into() })
             } else {
                 let on = parse_on_off(args);
+                // Off always passes.
+                if on && state.refused().await.is_some() {
+                    tracing::warn!("SCPI load on refused: the last setting was rejected");
+                    state.push_error(ScpiError::SETTINGS_CONFLICT).await;
+                    return None;
+                }
                 let bytes = if on { CMD_LOAD_ON } else { CMD_LOAD_OFF };
                 if let Some(d) = state.snapshot().await.device {
                     let _ = d.send(&bytes).await;
@@ -172,16 +187,24 @@ async fn handle_setpoint(state: &SharedState, mode: Mode, args: &str, is_query: 
         return Some(format!("{:.6}", v));
     }
 
-    let value: f32 = args.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    // NaN, infinity or a negative value never reaches the device (or the stored state).
+    let Some(value) = args.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) else {
+        tracing::warn!("SCPI setpoint is not a number: {args:?}");
+        state.push_error(ScpiError::DATA_TYPE).await;
+        state.set_refused(Some(Refused::Setpoint(mode))).await;
+        return None;
+    };
+    // A value outside the mode's range never reaches the device (or the stored state).
     let frame = match build_set_setpoint_cmd(mode, value) {
         Ok(frame) => frame,
         Err(e) => {
             tracing::warn!("SCPI setpoint rejected: {e}");
+            state.push_error(ScpiError::OUT_OF_RANGE).await;
+            state.set_refused(Some(Refused::Setpoint(mode))).await;
             return None;
         }
     };
     state.set_setpoint(mode, value).await;
+    state.set_refused(None).await;
     if let Some(d) = state.snapshot().await.device {
         // Make sure we are in the right mode first, then send setpoint.
         if state.snapshot().await.last_mode != mode {
@@ -238,5 +261,80 @@ mod tests {
         // 173.15 mΩ, as the device reported for a Li-ion cell.
         let status = alientek_el15::Status { dcr_mohm: 173.15, ..Default::default() };
         assert!((dcr_ohms(&status) - 0.17315).abs() < 1e-6);
+    }
+
+    const NO_ERROR: &str = "0,\"No error\"";
+    const CONFLICT: &str = "-221,\"Settings conflict\"";
+
+    /// Send `line` and return the reply of its last command.
+    async fn run(state: &SharedState, line: &str) -> Option<String> {
+        dispatch(state, line).await.pop().and_then(|d| d.reply)
+    }
+
+    async fn next_error(state: &SharedState) -> String {
+        run(state, "SYST:ERR?").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_setpoint_is_reported_and_blocks_load_on() {
+        for (cmd, error) in [
+            ("SOUR:CURR 99", "-222,\"Data out of range\""),
+            ("SOUR:RES 0", "-222,\"Data out of range\""),
+            ("SOUR:CURR nan", "-222,\"Data out of range\""),
+            ("SOUR:CURR abc", "-104,\"Data type error\""),
+            ("SOUR:CURR", "-104,\"Data type error\""),
+        ] {
+            let state = SharedState::default();
+            run(&state, cmd).await;
+            assert_eq!(next_error(&state).await, error, "{cmd}");
+            assert_eq!(next_error(&state).await, NO_ERROR, "{cmd}");
+            run(&state, "INP ON").await;
+            assert_eq!(next_error(&state).await, CONFLICT, "{cmd}");
+            // Switching off is never refused, and a refused value is not stored.
+            run(&state, "INP OFF").await;
+            assert_eq!(next_error(&state).await, NO_ERROR, "{cmd}");
+            assert_eq!(run(&state, "SOUR:CURR?").await.unwrap(), "12.000000");
+        }
+    }
+
+    #[tokio::test]
+    async fn load_on_works_again_once_the_setting_is_corrected() {
+        let state = SharedState::default();
+        // Neither clearing the errors nor choosing the same mode corrects the value.
+        run(&state, "SOUR:CURR 99;*CLS;SOUR:FUNC CURR").await;
+        assert_eq!(next_error(&state).await, NO_ERROR);
+        run(&state, "INP ON").await;
+        assert_eq!(next_error(&state).await, CONFLICT);
+
+        run(&state, "SOUR:CURR 1.5;INP ON").await;
+        assert_eq!(next_error(&state).await, NO_ERROR);
+
+        run(&state, "SOUR:CURR 99;*CLS;SOUR:FUNC RES;INP ON").await;
+        assert_eq!(next_error(&state).await, NO_ERROR);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_function_blocks_load_on() {
+        let state = SharedState::default();
+        run(&state, "SOUR:FUNC FOO").await;
+        assert_eq!(next_error(&state).await, "-224,\"Illegal parameter value\"");
+        run(&state, "INP ON").await;
+        assert_eq!(next_error(&state).await, CONFLICT);
+        run(&state, "SOUR:FUNC CURR;INP ON").await;
+        assert_eq!(next_error(&state).await, NO_ERROR);
+    }
+
+    #[tokio::test]
+    async fn the_error_queue_is_bounded() {
+        let state = SharedState::default();
+        for _ in 0..40 {
+            run(&state, "SOUR:CURR 99").await;
+        }
+        let mut errors = Vec::new();
+        while let Some(e) = run(&state, "SYST:ERR?").await.filter(|e| e != NO_ERROR) {
+            errors.push(e);
+        }
+        assert_eq!(errors.len(), 16);
+        assert_eq!(errors.last().unwrap(), "-350,\"Queue overflow\"");
     }
 }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use alientek_el15::firmware::{
-    DeviceIdentity, Firmware, FlashEvent, FlashOutcome, Flasher, HidTransport,
+    DeviceIdentity, Firmware, FlashEvent, Flasher, HidTransport,
     Transport, REPORT_LEN, USB_PID, USB_VID,
 };
 use anyhow::{bail, Context, Result};
@@ -56,7 +56,7 @@ pub fn flash(
     verbose: bool,
     cancel: impl FnMut() -> bool,
     on_event: impl FnMut(FlashEvent),
-) -> Result<FlashOutcome> {
+) -> Result<Option<u8>> {
     let _usb = lock_usb();
     let transport = Logged { inner: HidTransport::open()?, verbose };
     Ok(Flasher::new(transport).flash(firmware, cancel, on_event)?)
@@ -167,7 +167,7 @@ pub async fn run(path: &Path, yes: bool, verbose: bool) -> Result<()> {
             }
         });
     }
-    let outcome = tokio::task::spawn_blocking(move || {
+    let status = tokio::task::spawn_blocking(move || {
         let mut percent = usize::MAX;
         flash(
             &firmware,
@@ -186,18 +186,15 @@ pub async fn run(path: &Path, yes: bool, verbose: bool) -> Result<()> {
                     }
                 }
                 FlashEvent::Committing { .. } => {}
-                FlashEvent::Verifying => eprintln!("\rWriting 100%. Verifying...   "),
+                FlashEvent::Starting => eprintln!("\rWriting 100%. Starting...   "),
             },
         )
     })
     .await??;
-    match outcome {
-        FlashOutcome::Verified => println!("Update complete, confirmed by the device."),
-        FlashOutcome::Unverified(status) => println!(
-            "Everything was written, but the device did not confirm it ({}). \
-             Check that it starts and shows the new version.",
-            status.map_or("no answer".into(), |s| format!("status {s:#04x}"))
-        ),
+    println!("Everything was written, and the device accepted it.");
+    println!("Now turn the device off and on, and check that it starts and shows readings.");
+    if verbose {
+        println!("Final status: {}", status.map_or("none".into(), |s| format!("{s:#04x}")));
     }
     Ok(())
 }
@@ -224,7 +221,7 @@ pub fn probe_device() -> Result<()> {
     println!("  af 12 00 00 3f                  ERASES the firmware");
     println!("  af 13 <n> 38 <56 bytes> <csum>  firmware data");
     println!("  af 14 00 00 3d                  finish the segment");
-    println!("  af 15 00 01 a0 9b               verify and start");
+    println!("  af 15 00 01 a0 9b               start the new firmware");
     let mut buf = [0u8; REPORT_LEN];
     while device.read_timeout(&mut buf, 5).unwrap_or(0) > 0 {}
 

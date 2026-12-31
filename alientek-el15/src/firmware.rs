@@ -52,8 +52,6 @@ const CMD_ERASE: u8 = 0x12;
 const CMD_DATA: u8 = 0x13;
 const CMD_COMMIT: u8 = 0x14;
 const CMD_START: u8 = 0x15;
-/// Status of the final reply when the device accepted the firmware.
-const STATUS_VERIFIED: u8 = 0x90;
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Erasing took 1.9 s and 5.0 s in the capture.
@@ -340,18 +338,8 @@ pub enum FlashEvent {
     /// `done` of `total` bytes of the image are written.
     Writing { segment: usize, done: usize, total: usize },
     Committing { segment: usize },
-    /// The device is asked to check and start the new firmware.
-    Verifying,
-}
-
-/// How a completed update ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlashOutcome {
-    /// The device confirmed the firmware.
-    Verified,
-    /// Everything was written, but the device answered with another status, or not at all.
-    /// Check that it starts and shows the new version.
-    Unverified(Option<u8>),
+    /// The device is asked to start the new firmware.
+    Starting,
 }
 
 /// A failed update.
@@ -415,12 +403,17 @@ impl<T: Transport> Flasher<T> {
     /// The device is identified first and nothing is erased if the firmware is for other
     /// hardware. `cancel` is asked before each packet; once a [`FlashEvent::Erasing`] was
     /// reported, cancelling leaves the device without firmware.
+    ///
+    /// `Ok` means that the device accepted every packet. It holds the status of the final reply,
+    /// if there was one. Its meaning is unknown: the same device has answered `0x90` and `0x45` to
+    /// the same firmware, and works. Turn the device off and on afterwards and check that it
+    /// measures; before that, it has been seen to report only zeros.
     pub fn flash(
         &mut self,
         firmware: &Firmware,
         mut cancel: impl FnMut() -> bool,
         mut on_event: impl FnMut(FlashEvent),
-    ) -> Result<FlashOutcome, FlashError> {
+    ) -> Result<Option<u8>, FlashError> {
         let device = self.identify()?;
         let image = firmware.image_for(&device)?;
         let mut erased = false;
@@ -434,7 +427,7 @@ impl<T: Transport> Flasher<T> {
         erased: &mut bool,
         cancel: &mut dyn FnMut() -> bool,
         on_event: &mut dyn FnMut(FlashEvent),
-    ) -> Result<FlashOutcome, FlashErrorKind> {
+    ) -> Result<Option<u8>, FlashErrorKind> {
         let total = image.size();
         let mut done = 0;
         for (i, s) in image.segments.iter().enumerate() {
@@ -458,7 +451,7 @@ impl<T: Transport> Flasher<T> {
             self.step("the finished segment", CMD_COMMIT, 0, &[], COMMIT_TIMEOUT)?;
         }
 
-        on_event(FlashEvent::Verifying);
+        on_event(FlashEvent::Starting);
         self.send(CMD_START, 0, &[SEGMENT_KINDS[0]])?;
         // The device restarts, so losing the connection here is not a failed update.
         let status = self
@@ -466,10 +459,7 @@ impl<T: Transport> Flasher<T> {
             .ok()
             .flatten()
             .and_then(|r| r.first().copied());
-        Ok(match status {
-            Some(STATUS_VERIFIED) => FlashOutcome::Verified,
-            other => FlashOutcome::Unverified(other),
-        })
+        Ok(status)
     }
 
     /// Send a command and require its reply with status 0.
@@ -611,7 +601,7 @@ mod tests {
                     let id = self.identity.clone();
                     self.push(cmd, sub, &id);
                 }
-                _ if cmd == CMD_START => self.push(cmd, sub, &[STATUS_VERIFIED]),
+                _ if cmd == CMD_START => self.push(cmd, sub, &[0x90]),
                 _ => self.push(cmd, sub, &[0]),
             }
             Ok(())
@@ -622,7 +612,7 @@ mod tests {
         }
     }
 
-    fn flash(dev: &mut SimDevice) -> Result<FlashOutcome, FlashError> {
+    fn flash(dev: &mut SimDevice) -> Result<Option<u8>, FlashError> {
         let firmware = Firmware::parse(&file()).unwrap();
         Flasher::new(dev).flash(&firmware, || false, |_| {})
     }
@@ -679,18 +669,18 @@ mod tests {
         let mut events = Vec::new();
         let firmware = Firmware::parse(&file()).unwrap();
         let outcome = Flasher::new(&mut dev).flash(&firmware, || false, |e| events.push(e)).unwrap();
-        assert_eq!(outcome, FlashOutcome::Verified);
+        assert_eq!(outcome, Some(0x90));
         assert_eq!(dev.steps, [0x10, 0x11, 0x12, 0x14, 0x11, 0x12, 0x14, 0x15]);
         let sent: Vec<u8> = dev.written.iter().flat_map(|(h, d)| [h.clone(), d.clone()].concat()).collect();
         assert_eq!(sent, image(2));
         assert_eq!(events.first(), Some(&FlashEvent::Erasing { segment: 1 }));
-        assert_eq!(events.last(), Some(&FlashEvent::Verifying));
+        assert_eq!(events.last(), Some(&FlashEvent::Starting));
     }
 
     #[test]
     fn damaged_and_late_replies_are_not_taken_for_an_answer() {
         let mut dev = SimDevice { noise: true, ..SimDevice::new() };
-        assert_eq!(flash(&mut dev).unwrap(), FlashOutcome::Verified);
+        assert_eq!(flash(&mut dev).unwrap(), Some(0x90));
     }
 
     #[test]
@@ -727,10 +717,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_start_is_not_reported_as_success() {
-        for status in [Some(0x00), None] {
+    fn the_final_status_is_passed_on_and_does_not_fail_the_update() {
+        for status in [Some(0x45), None] {
             let mut dev = SimDevice { fault: Some((CMD_START, status)), ..SimDevice::new() };
-            assert_eq!(flash(&mut dev).unwrap(), FlashOutcome::Unverified(status));
+            assert_eq!(flash(&mut dev).unwrap(), status);
         }
     }
 

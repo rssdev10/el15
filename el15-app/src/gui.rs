@@ -35,7 +35,7 @@ use alientek_el15::{
     CMD_GET_CAP_CURRENT, CMD_LOAD_OFF, CMD_LOAD_ON, INTER_COMMAND_GAP,
 };
 
-use alientek_el15::firmware::{Firmware, FlashEvent, FlashOutcome};
+use alientek_el15::firmware::{Firmware, FlashEvent};
 use crate::flash::UsbState;
 use el15_scpi::{ScpiServer, ScpiServerConfig, SharedState as ScpiSharedState};
 
@@ -140,7 +140,8 @@ pub enum Message {
     SelectFirmwareFile,
     StartFlash,
     FlashEvent(FlashEvent),
-    FlashDone(Result<FlashOutcome, String>),
+    /// The final status byte, see `Flasher::flash`.
+    FlashDone(Result<Option<u8>, String>),
     StopFlash,
     Export,
     ExportDone(Result<PathBuf, String>),
@@ -252,7 +253,7 @@ pub struct AppState {
     flash_file: Option<(String, Result<Arc<Firmware>, String>)>,
     flash_event: Option<FlashEvent>,
     flash_progress: f32,
-    flash_outcome: Option<FlashOutcome>,
+    flash_done: bool,
     /// Stop was pressed once after erasing had begun; the next press stops.
     flash_stop_armed: bool,
     flash_error: Option<String>,
@@ -347,7 +348,7 @@ impl AppState {
             flash_file: None,
             flash_event: None,
             flash_progress: 0.0,
-            flash_outcome: None,
+            flash_done: false,
             flash_stop_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
@@ -1013,7 +1014,7 @@ impl AppState {
                 self.flash_error = None;
                 self.flash_event = None;
                 self.flash_progress = 0.0;
-                self.flash_outcome = None;
+                self.flash_done = false;
                 self.usb_state = UsbState::NotConnected;
                 return check_dfu_task();
             }
@@ -1035,7 +1036,7 @@ impl AppState {
                     self.flash_error = None;
                     self.flash_event = None;
                     self.flash_progress = 0.0;
-                    self.flash_outcome = None;
+                    self.flash_done = false;
                 }
             }
             Message::StartFlash => {
@@ -1050,7 +1051,7 @@ impl AppState {
                 self.flashing = true;
                 self.flash_event = None;
                 self.flash_progress = 0.0;
-                self.flash_outcome = None;
+                self.flash_done = false;
                 self.flash_stop_armed = false;
                 self.flash_error = None;
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -1085,7 +1086,7 @@ impl AppState {
                     FlashEvent::Writing { done, total, .. } => {
                         self.flash_progress = done as f32 / total as f32;
                     }
-                    FlashEvent::Verifying => self.flash_progress = 1.0,
+                    FlashEvent::Starting => self.flash_progress = 1.0,
                     _ => {}
                 }
             }
@@ -1102,9 +1103,9 @@ impl AppState {
                 self.flash_cancel_flag = None;
                 self.flash_stop_armed = false;
                 match res {
-                    Ok(outcome) => {
-                        info!("flash complete: {outcome:?}");
-                        self.flash_outcome = Some(outcome);
+                    Ok(status) => {
+                        info!("flash complete, final status {status:?}");
+                        self.flash_done = true;
                     }
                     Err(e) => {
                         warn!("flash failed: {e}");
@@ -2352,18 +2353,16 @@ impl AppState {
         } else if self.flashing {
             let stage = match self.flash_event {
                 Some(FlashEvent::Erasing { .. }) => t!("flash.erasing"),
-                Some(FlashEvent::Verifying | FlashEvent::Committing { .. }) => t!("flash.verifying"),
+                Some(FlashEvent::Starting | FlashEvent::Committing { .. }) => t!("flash.starting"),
                 _ => t!("flash.progress"),
             };
             text(format!("{stage} {:.0}%", progress * 100.0)).size(13).into()
         } else if let Some(err) = &self.flash_error {
             text(format!("{}: {}", t!("flash.error"), err)).size(13).color(red).into()
+        } else if self.flash_done {
+            text(t!("flash.done")).size(13).color(COLOR_LOAD_ON).into()
         } else {
-            match self.flash_outcome {
-                Some(FlashOutcome::Verified) => text(t!("flash.done")).size(13).color(COLOR_LOAD_ON).into(),
-                Some(FlashOutcome::Unverified(_)) => text(t!("flash.unverified")).size(13).color(amber).into(),
-                None => Space::new().height(0.0).into(),
-            }
+            Space::new().height(0.0).into()
         };
 
         container(
@@ -3024,7 +3023,7 @@ mod tests {
             flash_file: None,
             flash_event: None,
             flash_progress: 0.0,
-            flash_outcome: None,
+            flash_done: false,
             flash_stop_armed: false,
             flash_error: None,
             flash_cancel_flag: None,
@@ -3143,12 +3142,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_update_is_not_shown_as_an_error_or_verified() {
+    fn an_update_without_a_final_reply_is_not_an_error() {
         let mut state = test_state();
         state.flashing = true;
-        let _ = state.update(Message::FlashDone(Ok(FlashOutcome::Unverified(None))));
-        assert!(!state.flashing && state.flash_error.is_none());
-        assert_eq!(state.flash_outcome, Some(FlashOutcome::Unverified(None)));
+        let _ = state.update(Message::FlashDone(Ok(None)));
+        assert!(!state.flashing && state.flash_error.is_none() && state.flash_done);
     }
 
     #[test]

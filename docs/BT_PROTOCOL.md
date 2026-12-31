@@ -418,7 +418,8 @@ How this was established:
 
 - The packets come from a USB capture of ALIENTEK's updater writing firmware 1.7. Replaying the
   captured replies to our implementation makes it send the same 6777 packets, byte for byte (the
-  updater repeats the first query; we send it once).
+  updater repeats the first query; we send it once). Our implementation has also written firmware 1.7
+  to a real HW 2.0 device, which works afterwards.
 - The file format and the memory layout come from the 1.7 file itself.
 - The device side (the bootloader) is not part of the `.atk` file, so its checks are unknown.
 - The application in the 1.7 file contains no USB HID descriptor, so the HID interface probably
@@ -451,7 +452,7 @@ Replies have the same form with `DF` instead of `AF`, and repeat `<cmd>` and `<s
 ### Command sequence
 
 An image has **two segments**. Each is sent as AF11 (header) → AF12 (erase) → AF13 (data) →
-AF14 (commit). A final AF15 verifies the image and starts it.
+AF14 (commit). A final AF15 starts the new firmware.
 
 | Step | Packet | Reply | Description |
 |------|--------|-------|-------------|
@@ -460,9 +461,15 @@ AF14 (commit). A final AF15 verifies the image and starts it.
 | Erase | `AF 12 00 00 3F` | `DF 12 00 01 <status> …` | Takes about 2 s for segment 1, 5 s for segment 2. The old firmware is gone from here on. |
 | Data | `AF 13 <n> <len> <data…> <csum>` | `DF 13 <n> 01 <status> …` | 56-byte chunks, the last one shorter. `n` counts chunks modulo 256, from 0 in each segment. |
 | Commit | `AF 14 00 00 3D` | `DF 14 00 01 <status> …` | |
-| Verify | `AF 15 00 01 A0 9B` | `DF 15 00 01 <status> …` | After both segments. `90` = verified; the device restarts. |
+| Start | `AF 15 00 01 A0 9B` | `DF 15 00 01 <status> …` | After both segments. The device restarts. The meaning of the status is unknown, see below. |
 
 Status `00` means OK for all steps but the last.
+
+The final status does not tell whether the update worked: the same device answered `90` to
+ALIENTEK's updater and `45` to ours, for the same file and the same packets, and worked after both.
+
+After our update the device restarted and answered over BLE, but its status packets were all zeros
+(mode, setpoint and temperature too) until it was turned off and on. Seen once; the cause is unknown.
 
 ### ATK file format
 

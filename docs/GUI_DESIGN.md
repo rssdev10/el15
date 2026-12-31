@@ -268,7 +268,7 @@ Dedicated secondary page accessed from Settings > Maintenance > "Open Firmware U
    - No DFU only: "Start Upgrade is disabled until a DFU device is detected."
    - File is for other hardware: the reason
 8. **Progress bar** (of the current segment; an update has two)
-9. **Status text** (stage and %, error, "complete", or "written, but not confirmed by the device")
+9. **Status text** (stage and %, error, or "written" with the advice to turn the device off and on)
 10. **Close** button
 
 ### Start Upgrade Button Rules

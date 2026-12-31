@@ -16,8 +16,8 @@ Cargo feature `ble` (default) brings Bluetooth LE through `btleplug`. With
 keeps the command frames, the checksum and the reply parsers, for use over your own link.
 Feature `serde` adds `Serialize`/`Deserialize` to the status and version types.
 Feature `flash` adds the `firmware` module: checking ALIENTEK's `.atk` firmware files and
-writing them over USB (through `hidapi`). Its packets match a capture of ALIENTEK's own updater,
-but it has not yet updated a real device.
+writing them over USB (through `hidapi`). Its packets match a capture of ALIENTEK's own updater, and
+it has reinstalled firmware 1.7 on a real device with hardware 2.0.
 
 The protocol was reverse-engineered from the Bluetooth traffic of ALIENTEK's official
 Android app, ATK-xTOOL, and cross-checked against the Python project DM40GUI. Verified

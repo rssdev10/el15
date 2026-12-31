@@ -58,6 +58,8 @@ el15 --flash ./firmware/atk_el15_v1.7.atk --verbose-flash
 at once until erasing begins; after that the old firmware is gone, so it takes a second Ctrl-C.
 If an update is interrupted, enter DFU mode again and repeat it.
 
+After the update, turn the device off and on and check that it shows readings.
+
 ## SCPI logging line format
 
 `[YYYY-MM-DD HH:MM:SS.mmm ±zz:zz] <peer> <-- | --> <Q|W|Q+W> <HEAD> reply=...`

@@ -125,5 +125,15 @@
   "flash.help_no_dfu": "未检测到 DFU 设备，无法开始升级。",
   "flash.help_no_file_no_dfu": "请选择固件文件并将设备连接到 DFU 模式。",
   "flash.confirm_title": "确认固件更新",
-  "flash.confirm_msg": "固件更新可能会中断设备运行。请确保设备处于 DFU 模式，且不要在更新过程中断开 USB/电源。"
+  "flash.confirm_msg": "固件更新可能会中断设备运行。请确保设备处于 DFU 模式，且不要在更新过程中断开 USB/电源。",
+  "flash.dfu_no_answer": "USB 已连接，但设备未处于 DFU 模式",
+  "flash.file_ok": "文件有效",
+  "flash.file_bad": "无法使用此文件",
+  "flash.erasing": "正在擦除…",
+  "flash.verifying": "正在校验…",
+  "flash.unverified": "固件已全部写入，但设备未确认。请检查设备能否启动并显示新版本。",
+  "flash.stop_warning": "旧固件已被擦除。现在停止会使设备没有固件。如仍要停止，请再次点击停止按钮。",
+  "flash.confirm_firmware": "固件：",
+  "flash.confirm_device": "设备：",
+  "flash.confirm_image": "写入的映像："
 }

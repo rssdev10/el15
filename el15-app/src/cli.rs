@@ -61,9 +61,18 @@ pub struct Cli {
     #[arg(long)]
     pub list_usb: bool,
 
-    /// Flash a firmware image to the device using DFU.
+    /// Update the firmware over USB. Checks the file and the device, then asks.
+    /// Put the device in DFU mode (Settings > Others > DFU) first.
     #[arg(long, value_name = "FIRMWARE.atk")]
     pub flash: Option<PathBuf>,
+
+    /// Check a firmware file, and the device if it is connected in DFU mode. Writes nothing.
+    #[arg(long, value_name = "FIRMWARE.atk", conflicts_with = "flash")]
+    pub flash_check: Option<PathBuf>,
+
+    /// Do not ask before --flash.
+    #[arg(long, requires = "flash")]
+    pub yes: bool,
 
     /// Verbose flash output: show every HID packet sent/received during firmware update.
     #[arg(long)]
@@ -83,6 +92,19 @@ pub struct Cli {
     pub usb_vid: Option<u16>,
     #[arg(long, value_parser = parse_hex_u16)]
     pub usb_pid: Option<u16>,
+}
+
+impl Cli {
+    /// Whether these options run without the GUI.
+    pub fn is_cli(&self) -> bool {
+        self.no_gui
+            || self.list_usb
+            || self.scan
+            || self.flash.is_some()
+            || self.flash_check.is_some()
+            || self.dfu_probe
+            || self.debug
+    }
 }
 
 fn parse_hex_u16(s: &str) -> Result<u16, String> {

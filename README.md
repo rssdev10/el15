@@ -84,7 +84,8 @@ el15 --list-usb                          # Enumerate USB devices
 el15 --no-gui --scan                     # Scan for BLE EL15 devices
 el15 --no-gui --port 5555                # Connect to the first EL15 and run SCPI
 el15 --no-gui --device <id>              # Connect to a specific BLE device
-el15 --flash firmware/atk_el15_v1.7.atk  # Flash firmware through USB HID DFU
+el15 --flash-check firmware/atk_el15_v1.7.atk  # Check a firmware file, write nothing
+el15 --flash firmware/atk_el15_v1.7.atk  # Update the firmware through USB HID DFU
 el15 --no-gui --log scpi.log -v          # Enable verbose SCPI file logging
 ```
 

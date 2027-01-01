@@ -145,8 +145,8 @@ command exists that could transmit them. Those editors are commented out in `bat
   is always drawn — there is no cap on how many samples a plot may cover — and single-sample
   transients survive decimation.
 - A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**: a disconnect or
-  a paused log is bridged by a thin dashed line that holds the last value, followed by a
-  vertical step to the next one. A slope would suggest a change that nobody measured. An isolated reading between two gaps is
+  a paused log is bridged by a thin dashed line that holds the last value. It is not
+  connected to the next value, because that would suggest a change that nobody measured. An isolated reading between two gaps is
   drawn as a dot.
 - Time mode controls (bottom toolbar row, left-aligned):
   - **Mode toggle button** shows current mode: `⟳ Roll` or `∞ Infinite`; click to switch.

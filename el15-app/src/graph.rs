@@ -845,14 +845,10 @@ fn draw_trace(
     // One path for each gap: in a common path iced also draws lines between the gaps.
     let edges = edge_bridges(visible, ctx, &value_fn);
     let edges = edges.iter().map(|&((t1, v1), (t2, v2))| ((ctx.x_of(t1), v1), (ctx.x_of(t2), v2)));
-    for ((x1, v1), (x2, v2)) in bridges(&segments).chain(edges) {
-        // The last value is held, then it jumps to the new one: a slope would suggest a
-        // gradual change that nobody measured.
-        let corner = Point::new(x2, y_of(v1));
-        frame.stroke(&Path::line(Point::new(x1, y_of(v1)), corner), dashed);
-        if v1 != v2 {
-            frame.stroke(&Path::line(corner, Point::new(x2, y_of(v2))), stroke);
-        }
+    for ((x1, v1), (x2, _)) in bridges(&segments).chain(edges) {
+        // The last value is held and not connected to the new one: a line between them would
+        // suggest a change that nobody measured.
+        frame.stroke(&Path::line(Point::new(x1, y_of(v1)), Point::new(x2, y_of(v1))), dashed);
     }
 
     for seg in segments {

@@ -78,15 +78,20 @@ pub struct Sample {
     pub load_on: bool,
 }
 
+/// Decoded here, because iced's own function brings decoders for every image format.
+fn window_icon() -> Option<window::Icon> {
+    let png = include_bytes!("../../img/icon_el15_256.png");
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    window::icon::from_rgba(image.into_raw(), width, height).ok()
+}
+
 pub fn run(args: Cli) -> Result<()> {
     let settings = settings::load();
     i18n::set_language(&settings.language);
     info!("starting GUI; settings={:?}", settings);
 
-    let icon = iced::window::icon::from_file_data(
-        include_bytes!("../../img/icon_el15_256.png"),
-        Some(image::ImageFormat::Png),
-    ).ok();
+    let icon = window_icon();
 
     let win_settings = window::Settings {
         size: Size::new(settings.window_width, settings.window_height),
@@ -3413,6 +3418,11 @@ mod tests {
             update_check: UpdateCheck::NotYet,
             new_version: None,
         }
+    }
+
+    #[test]
+    fn the_window_icon_can_be_decoded() {
+        assert!(window_icon().is_some());
     }
 
     #[test]

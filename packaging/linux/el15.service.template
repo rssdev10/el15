@@ -7,7 +7,7 @@ After=bluetooth.target network.target
 
 [Service]
 Type=simple
-ExecStart=@EL15_BIN@ --no-gui --port @PORT@
+ExecStart="@EL15_BIN@" --no-gui --port @PORT@
 Restart=on-failure
 RestartSec=3
 

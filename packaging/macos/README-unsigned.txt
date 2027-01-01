@@ -1,41 +1,59 @@
-EL15 controller — macOS unsigned app
+EL15 controller for macOS
 
-This package contains an unsigned macOS application bundle (.app) and disk image (.dmg).
-It has NOT been notarized with an Apple Developer Certificate.
+Needs macOS 11 or newer. Take the file for your Mac (Apple menu > About This Mac):
+  arm64     Apple M1 and later
+  x86_64    Intel
 
-=== Installing ===
 
-1. Open EL15.dmg (or extract the app from the .zip archive).
-2. Drag EL15.app to your Applications folder.
+INSTALL
 
-=== First launch ===
+1. Open the .dmg file.
+2. Drag EL15 onto the Applications folder next to it.
 
-macOS will refuse to open the app on the first try. Allow it via one of:
 
-  A) Right-click EL15.app in Finder → Open → Open in the dialog.
+FIRST LAUNCH
 
-  B) Terminal:
-       xattr -dr com.apple.quarantine /Applications/EL15.app
+EL15 is not registered with Apple, so macOS blocks it once.
 
-  C) System Settings → Privacy & Security → "Allow Anyway" next to the EL15 entry.
+macOS 15 or newer:
+  1. Open EL15 from Applications. macOS says it was not opened. Click Done.
+  2. Open System Settings > Privacy & Security and scroll down to Security.
+  3. Click "Open Anyway" next to EL15 and confirm.
 
-=== Bluetooth permission ===
+macOS 14 or older:
+  Control-click EL15 in Applications, choose Open, then Open again.
 
-On first run macOS asks to grant Bluetooth access. Click Allow — it is required to
-talk to the EL15 device.
+Or, on any version, run this in Terminal:
+  xattr -dr com.apple.quarantine /Applications/EL15.app
 
-=== USB / DFU permission ===
 
-Firmware flashing reaches the device via libusb. macOS does not require special
-permissions for libusb-class accesses on USB Mass Storage / DFU profiles, but if you
-encounter "Operation not permitted" make sure no other process holds the device open.
+BLUETOOTH
 
-Background SCPI service (launchd LaunchAgent):
-  ./packaging/macos/install-service.sh           # ~/Library/LaunchAgents/com.el15.daemon.plist
-  launchctl list | grep el15
-  tail -f /tmp/el15.out.log /tmp/el15.err.log
-  ./packaging/macos/uninstall-service.sh
+Click Allow when macOS asks for Bluetooth access. If you refused, or EL15 finds no
+device after an update, switch EL15 off and on again in
+System Settings > Privacy & Security > Bluetooth.
 
-Customise port or binary path:
-  PORT=5556 EL15_BIN=/Applications/EL15.app/Contents/MacOS/el15 \
-      ./packaging/macos/install-service.sh
+
+FIRMWARE UPDATE
+
+Uses a USB cable and needs no driver. On the device, open Settings > Others > DFU first.
+
+
+COMMAND LINE
+
+  /Applications/EL15.app/Contents/MacOS/el15 --help
+
+
+START THE SCPI SERVER AT LOGIN (optional)
+
+The scripts are in the .zip archive of the release. Install EL15 in Applications and open it once
+to allow Bluetooth. Then quit it (only one program can use the device at a time) and run,
+in the folder of the extracted archive:
+
+  bash packaging/macos/install-service.sh
+  bash packaging/macos/uninstall-service.sh      (to remove it)
+
+Another port:
+  PORT=5556 bash packaging/macos/install-service.sh
+
+Anyone on your network can control the load through this server. See docs/SECURITY.md.

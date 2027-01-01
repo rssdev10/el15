@@ -74,7 +74,7 @@ jobs:
           crate_name=$(basename "$crate_file")
           mkdir -p dist
           cp "$crate_file" "dist/$crate_name"
-          shasum -a 256 "dist/$crate_name" | awk '{print $1}' > "dist/$crate_name.sha256"
+          (cd dist && shasum -a 256 "$crate_name" > "$crate_name.sha256")
           echo "crate_name=$crate_name" >> "$GITHUB_OUTPUT"
 
       - name: Release library package
@@ -109,26 +109,26 @@ jobs:
             arch: x86_64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: el15-linux-x86_64.zip
             binary: el15
           - label: windows
             arch: x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: el15-windows-x86_64.zip
             binary: el15.exe
           - label: macos
             arch: x86_64
             runner: macos-latest
             target: x86_64-apple-darwin
-            archive: el15-macos-x86_64.zip
             binary: el15
           - label: macos
             arch: arm64
             runner: macos-latest
             target: aarch64-apple-darwin
-            archive: el15-macos-arm64.zip
             binary: el15
+
+    env:
+      # Read only by the macOS builds; the same value as in create_app_bundle.sh.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - uses: actions/checkout@v6
@@ -162,15 +162,18 @@ jobs:
             libxrandr-dev \
             pkg-config
 
-      - name: Install macOS dependencies
-        if: runner.os == 'macOS'
-        shell: bash
-        run: brew install libusb pkg-config
-
       - name: Install Windows dependencies (vcpkg libusb)
         if: runner.os == 'Windows'
         shell: pwsh
         run: vcpkg install libusb:x64-windows-static-md
+
+      - name: Name the packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(cargo pkgid --locked -p el15-app)  # ends with #0.2.0 or @0.2.0
+          name="el15-${id##*[@#]}-${{ matrix.platform.label }}-${{ matrix.platform.arch }}"
+          echo "PACKAGE=$name" >> "$GITHUB_ENV"
 
       - name: Build app
         run: cargo build --locked --release -p el15-app --target ${{ matrix.platform.target }}
@@ -189,14 +192,14 @@ jobs:
           cp -R docs dist/el15/docs
           cp README.md LICENSE dist/el15/
           cp packaging/linux/README.txt dist/el15/PLATFORM.txt
-          (cd dist && zip -r "${{ matrix.platform.archive }}" el15)
-          shasum -a 256 "dist/${{ matrix.platform.archive }}" | awk '{print $1}' > "dist/${{ matrix.platform.archive }}.sha256"
+          mkdir -p dist/el15/packaging
+          cp -R packaging/linux dist/el15/packaging/linux
+          (cd dist && zip -r "${{ env.PACKAGE }}.zip" el15)
+          (cd dist && shasum -a 256 "${{ env.PACKAGE }}.zip" > "${{ env.PACKAGE }}.zip.sha256")
 
       - name: Stage macOS full archive (.app + .dmg)
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          APP_VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           rm -rf dist && mkdir -p dist
@@ -204,19 +207,23 @@ jobs:
             --release \
             --dmg \
             --output-dir dist \
-            --binary-path "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}" \
-            --version "$APP_VERSION"
+            --binary-path "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}"
+          # Both macOS jobs upload to one release: give each disk image its architecture.
+          mv dist/EL15.dmg "dist/${{ env.PACKAGE }}.dmg"
           # Wrap CLI tools + app + docs into a single full archive.
           mkdir -p dist/el15
-          cp "target/${{ matrix.platform.target }}/release/${{ matrix.platform.binary }}" dist/el15/
+          # A link: a second copy of the program would double the archive.
+          ln -s EL15.app/Contents/MacOS/el15 dist/el15/el15
           cp "target/${{ matrix.platform.target }}/release/scpi-test" dist/el15/
           cp -R docs dist/el15/docs
           cp README.md LICENSE dist/el15/
           cp packaging/macos/README-unsigned.txt dist/el15/PLATFORM.txt
+          mkdir -p dist/el15/packaging
+          cp -R packaging/macos dist/el15/packaging/macos
           cp -R dist/EL15.app dist/el15/EL15.app
-          ditto -c -k --sequesterRsrc --keepParent dist/el15 "dist/${{ matrix.platform.archive }}"
-          shasum -a 256 "dist/${{ matrix.platform.archive }}" | awk '{print $1}' > "dist/${{ matrix.platform.archive }}.sha256"
-          shasum -a 256 dist/EL15.dmg | awk '{print $1}' > dist/EL15.dmg.sha256
+          ditto -c -k --sequesterRsrc --keepParent dist/el15 "dist/${{ env.PACKAGE }}.zip"
+          (cd dist && shasum -a 256 "${{ env.PACKAGE }}.zip" > "${{ env.PACKAGE }}.zip.sha256")
+          (cd dist && shasum -a 256 "${{ env.PACKAGE }}.dmg" > "${{ env.PACKAGE }}.dmg.sha256")
 
       - name: Stage Windows full archive
         if: runner.os == 'Windows'
@@ -229,36 +236,38 @@ jobs:
           Copy-Item -Recurse docs dist/el15/docs
           Copy-Item README.md, LICENSE dist/el15/
           Copy-Item packaging/windows/README.txt dist/el15/PLATFORM.txt
-          Compress-Archive -Path dist/el15/* -DestinationPath "dist/${{ matrix.platform.archive }}" -Force
-          (Get-FileHash "dist/${{ matrix.platform.archive }}" -Algorithm SHA256).Hash.ToLower() | Set-Content "dist/${{ matrix.platform.archive }}.sha256"
+          New-Item -ItemType Directory -Path dist/el15/packaging | Out-Null
+          Copy-Item -Recurse packaging/windows dist/el15/packaging/windows
+          Compress-Archive -Path dist/el15 -DestinationPath "dist/${{ env.PACKAGE }}.zip" -Force
+          $hash = (Get-FileHash "dist/${{ env.PACKAGE }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ env.PACKAGE }}.zip`n" | Set-Content -NoNewline "dist/${{ env.PACKAGE }}.zip.sha256"
 
       - name: Release artifacts (non-mac)
         if: startsWith(github.ref, 'refs/tags/') && runner.os != 'macOS'
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/${{ matrix.platform.archive }}
-            dist/${{ matrix.platform.archive }}.sha256
+            dist/${{ env.PACKAGE }}.zip
+            dist/${{ env.PACKAGE }}.zip.sha256
 
       - name: Release artifacts (mac)
         if: startsWith(github.ref, 'refs/tags/') && runner.os == 'macOS'
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/${{ matrix.platform.archive }}
-            dist/${{ matrix.platform.archive }}.sha256
-            dist/EL15.dmg
-            dist/EL15.dmg.sha256
+            dist/${{ env.PACKAGE }}.zip
+            dist/${{ env.PACKAGE }}.zip.sha256
+            dist/${{ env.PACKAGE }}.dmg
+            dist/${{ env.PACKAGE }}.dmg.sha256
 
       - name: Upload workflow_dispatch artifacts
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
-          name: el15-${{ matrix.platform.label }}-${{ matrix.platform.arch }}
+          name: ${{ env.PACKAGE }}
           path: |
-            dist/${{ matrix.platform.archive }}
-            dist/${{ matrix.platform.archive }}.sha256
-            dist/EL15.dmg
-            dist/EL15.dmg.sha256
+            dist/*.zip
+            dist/*.dmg
+            dist/*.sha256
           if-no-files-found: ignore
           retention-days: 7

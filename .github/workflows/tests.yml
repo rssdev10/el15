@@ -73,3 +73,42 @@ jobs:
 
       - name: Library package
         run: cargo publish -p alientek-el15 --dry-run
+
+  packaging-scripts:
+    name: Packaging scripts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck packaging/*/*.sh
+
+      # Another program stands in for el15.exe: this checks the task, not the server.
+      - name: Install and remove the Windows task
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory "$env:RUNNER_TEMP\with space"
+          Copy-Item "$env:SystemRoot\System32\where.exe" "$dir\el15.exe"
+
+          cmd /c packaging\windows\install-service.bat "$dir\el15.exe" 99999
+          if ($LASTEXITCODE -eq 0) { throw 'port 99999 was accepted' }
+
+          # Twice: installing over an existing task must work too.
+          foreach ($port in 5556, 5557) {
+            cmd /c packaging\windows\install-service.bat "$dir\el15.exe" $port
+            if ($LASTEXITCODE -ne 0) { throw 'install failed' }
+            $action = (Get-ScheduledTask -TaskName EL15).Actions[0]
+            if ($action.Execute -ne "$dir\el15.exe") { throw "program: $($action.Execute)" }
+            if ($action.Arguments -ne "--no-gui --port $port") { throw "arguments: $($action.Arguments)" }
+          }
+
+          cmd /c packaging\windows\uninstall-service.bat
+          if (Get-ScheduledTask -TaskName EL15 -ErrorAction SilentlyContinue) { throw 'the task is still there' }
+          exit 0

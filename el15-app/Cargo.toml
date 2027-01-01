@@ -56,6 +56,10 @@ open = "5"
 [dev-dependencies]
 iced_test.workspace = true
 
+# Build libusb in: linked to Homebrew's copy, the app would not start on a Mac without it.
+[target.'cfg(target_os = "macos")'.dependencies]
+rusb = { workspace = true, features = ["vendored"] }
+
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["wincon"] }
 

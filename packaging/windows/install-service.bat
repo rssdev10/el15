@@ -1,36 +1,54 @@
 @echo off
-rem Install the EL15 SCPI server as a Windows service using sc.exe.
-rem Run from an elevated (Administrator) command prompt.
+rem Start the EL15 SCPI server at login, as a Task Scheduler task of the current user.
+rem Run from an administrator command prompt.
 rem
 rem Usage:   install-service.bat [path\to\el15.exe] [port]
-rem Default: el15.exe in PATH, port 5555
+rem Default: el15.exe of the extracted release archive, port 5555
 rem
-rem Note: sc.exe-created services run as LocalSystem by default. If your
-rem Bluetooth adapter is per-user, prefer Task Scheduler with "At log on"
-rem trigger and "Run only when user is logged on" instead (see README).
+rem It is a task and not a Windows service: el15.exe does not implement the service protocol,
+rem and Bluetooth belongs to the logged-in user.
 
 setlocal
-set EL15_BIN=%~1
-if "%EL15_BIN%"=="" set EL15_BIN=el15.exe
-set PORT=%~2
-if "%PORT%"=="" set PORT=5555
+set "EL15_BIN=%~f1"
+if "%~1"=="" set "EL15_BIN=%~dp0..\..\el15.exe"
+for %%I in ("%EL15_BIN%") do set "EL15_BIN=%%~fI"
+set "EL15_PORT=%~2"
+if "%~2"=="" set "EL15_PORT=5555"
 
-echo Installing el15 service...
-echo   binary: %EL15_BIN%
-echo   port  : %PORT%
-
-sc create EL15 binPath= "\"%EL15_BIN%\" --no-gui --port %PORT%" start= auto DisplayName= "ALIENTEK EL15 SCPI server"
+if not exist "%EL15_BIN%" (
+    echo Not found: "%EL15_BIN%"
+    echo Usage: install-service.bat path\to\el15.exe [port]
+    exit /b 1
+)
+net session >nul 2>&1
 if errorlevel 1 (
-    echo.
-    echo Failed to create service. Make sure you are running as Administrator.
+    echo Run this from an administrator command prompt.
     exit /b 1
 )
 
-sc description EL15 "Background TCP SCPI server bridging to the EL15 DC electronic load over BLE."
-sc start EL15
+rem Versions up to 0.1.4 created a Windows service here, which could not start.
+sc query EL15 >nul 2>&1 && sc delete EL15 >nul
 
-echo.
-echo Service 'EL15' installed and started.
-echo   stop      : sc stop EL15
+powershell -NoProfile -Command ^
+  "$ErrorActionPreference = 'Stop';" ^
+  "$port = 0; if (-not [int]::TryParse($env:EL15_PORT, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw 'The port must be 1-65535.' };" ^
+  "$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name;" ^
+  "$action = New-ScheduledTaskAction -Execute $env:EL15_BIN -Argument ('--no-gui --port ' + $port);" ^
+  "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user;" ^
+  "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive;" ^
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1);" ^
+  "Stop-ScheduledTask -TaskName EL15 -ErrorAction SilentlyContinue;" ^
+  "Register-ScheduledTask -TaskName EL15 -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null;" ^
+  "Start-ScheduledTask -TaskName EL15"
+if errorlevel 1 (
+    echo The task was not installed or started.
+    exit /b 1
+)
+
+echo The EL15 SCPI server was started and will start when you log in.
+echo   program   : %EL15_BIN%
+echo   port      : %EL15_PORT%
+echo   status    : schtasks /query /tn EL15
+echo   stop      : schtasks /end /tn EL15
 echo   uninstall : uninstall-service.bat
 endlocal

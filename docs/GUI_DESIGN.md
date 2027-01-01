@@ -100,7 +100,8 @@ or the timer — those are front-panel settings. See `docs/BT_PROTOCOL.md`.
   confused. The device stores milliamps, so the readback is quantised (5.0 comes back as
   5.0000010) and must never be compared for exact equality. Shows "—" until the device answers.
 - The discharge current is **not** present in the status packet, so it is requested explicitly on
-  entering CAP mode and after every write.
+  entering CAP mode, after every write and twice a second in CAP mode. The input shows the value the
+  device reports, also after a change with its knob, unless the user is typing there.
 
 *Previously* this panel offered editable Timer, Cutoff voltage, Chemistry and Cells controls. None
 of them was ever transmitted to the device, and no BLE command exists that could transmit them —
@@ -143,8 +144,9 @@ command exists that could transmit them. Those editors are commented out in `bat
 - Traces are **min/max decimated** to at most two points per horizontal pixel. The full time span
   is always drawn — there is no cap on how many samples a plot may cover — and single-sample
   transients survive decimation.
-- A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**, so a disconnect or
-  a paused log renders as a gap instead of a straight line. An isolated reading between two gaps is
+- A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**: a disconnect or
+  a paused log is bridged by a thin dashed line that holds the last value. It is not
+  connected to the next value, because that would suggest a change that nobody measured. An isolated reading between two gaps is
   drawn as a dot.
 - Time mode controls (bottom toolbar row, left-aligned):
   - **Mode toggle button** shows current mode: `⟳ Roll` or `∞ Infinite`; click to switch.
@@ -153,8 +155,13 @@ command exists that could transmit them. Those editors are commented out in `bat
   - **Roll mode**: the last N seconds; time window input + "Set" button are shown. The domain is the
     window itself, so a partly-filled window draws on the right-hand portion of the canvas rather
     than stretching to fill it. The window is clamped to the history retention setting.
+    While collecting is paused (Samples panel), the graph stands still: `0` is the moment of the
+    pause. After Resume it follows the current time again, with a dashed line over the pause.
+    The dashed line is also drawn when the last earlier value is older than the window, and while no
+    samples arrive. Only
+    an empty or cleared buffer shows "no data".
   - **Infinite mode**: everything retained in the buffer since the last Clear; the window input and
-    "Set" are hidden.
+    "Set" are hidden. The labels are clock times, so a pause keeps its real length.
   - **Clear button** (both modes): sets the graph's view epoch to now. Samples before the epoch are
     hidden from the graph in **both** modes, but are **not** deleted — a CSV export still contains
     them. Pressing Clear is the only action that hides recorded data from the graph.
@@ -169,6 +176,8 @@ command exists that could transmit them. Those editors are commented out in `bat
 ### 6. Samples Panel
 - Sample count
 - Last sample summary (V/I/P values)
+- Pause/Resume button (stops collecting samples and the graph; the readings above stay live;
+  not saved: the app always starts collecting)
 - Clear button (deletes all samples — unlike the chart's Clear, this discards data that would
   otherwise be exportable; it also resets the chart's view epoch)
 - Export button (saves CSV with columns: timestamp, voltage, current, power, resistance, mode)

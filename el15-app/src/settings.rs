@@ -17,7 +17,6 @@ pub struct Settings {
     /// Look for a newer release of the application at the start and when the settings are opened.
     #[serde(default = "default_check_updates")]
     pub check_updates: bool,
-    pub logging_paused: bool,
     pub last_device_id: Option<String>,
     pub last_export_dir: Option<std::path::PathBuf>,
     pub last_mode: ModeKind,
@@ -228,7 +227,6 @@ impl Default for Settings {
             language: i18n::detect_system_language(),
             poll_interval_ms: 200,
             auto_connect: true,
-            logging_paused: false,
             check_updates: default_check_updates(),
             last_device_id: None,
             last_export_dir: None,
@@ -281,6 +279,14 @@ pub fn save(s: &Settings) -> Result<(), confy::ConfyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up to 0.1.4 the file kept the Pause button's state; now collecting always starts running.
+    #[test]
+    fn a_file_with_the_old_pause_state_still_loads() {
+        let saved = Settings { poll_interval_ms: 500, ..Default::default() };
+        let file = format!("logging_paused = true\n{}", toml::to_string(&saved).unwrap());
+        assert_eq!(toml::from_str::<Settings>(&file).unwrap().poll_interval_ms, 500);
+    }
 
     #[test]
     fn settings_stay_in_the_folder_used_by_earlier_versions() {

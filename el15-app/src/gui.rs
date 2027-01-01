@@ -56,6 +56,10 @@ pub const COLOR_POWER:   Color = Color::from_rgb(0.70, 0.40, 0.95); // purple
 /// Added to the time a burst of commands takes before polls go on.
 const POLL_PAUSE_SLACK: Duration = Duration::from_millis(300);
 
+/// How often the CAP discharge current is read in CAP mode, to follow the device's knob.
+/// It is not in the status packets.
+const CAP_CURRENT_INTERVAL: Duration = Duration::from_millis(500);
+
 const COLOR_LOAD_ON: Color = Color::from_rgb(0.20, 0.78, 0.35);
 const COLOR_LOAD_OFF: Color = Color::from_rgb(0.45, 0.45, 0.50);
 
@@ -268,10 +272,15 @@ pub struct AppState {
     /// `DF 07 03 0A` reply. `None` until the device answers — it is never
     /// present in the periodic status packet.
     device_cap_current: Option<f32>,
+    /// When the CAP discharge current was last asked for.
+    cap_current_asked: Option<std::time::Instant>,
     /// Epoch set by the graph's **Clear** button: samples older than this are
     /// hidden from the graph but kept in the buffer for CSV export.  Set here
     /// and nowhere else, so nothing but Clear can hide recorded data.
     graph_start_time: Option<DateTime<Local>>,
+    /// When collecting samples was paused; the graph stands still since. Not saved, so that
+    /// a forgotten pause does not lose the samples of the next run.
+    paused_at: Option<DateTime<Local>>,
     /// Retained for the CAP cells selector, which is commented out in
     /// `battery_params_panel` because the cutoff it feeds cannot be sent
     /// over BLE. Kept so that editor can be restored as-is.
@@ -402,7 +411,9 @@ impl AppState {
             graph_time_input: time_window_str,
             graph_retention_input: retention_str,
             device_cap_current: None,
+            cap_current_asked: None,
             graph_start_time: None,
+            paused_at: None,
             cells_combo_state: combo_box::State::new((1u8..=20).map(|n| n.to_string()).collect()),
             show_flash_page: false,
             flash_file: None,
@@ -604,6 +615,28 @@ impl AppState {
         }
     }
 
+    /// Show the CAP discharge current the device reports: it may have been changed with the
+    /// knob. Text that the user is typing stays.
+    fn follow_cap_current(&mut self, amps: f32) {
+        // The device answers 5.000001 for 5 A.
+        let shown = |a: f32| format!("{a:.3}");
+        let input = &mut self.settings.cap.current_input;
+        let untouched = self
+            .device_cap_current
+            .is_none_or(|before| input.parse::<f32>().is_ok_and(|v| shown(v) == shown(before)));
+        if untouched && is_cap_current_valid(&shown(amps)) {
+            *input = shown(amps);
+        }
+        self.device_cap_current = Some(amps);
+    }
+
+    /// Whether to ask for the CAP discharge current now.
+    fn cap_current_due(&self) -> bool {
+        self.settings.last_mode == ModeKind::CAP
+            && self.device_in_mode(ModeKind::CAP)
+            && self.cap_current_asked.is_none_or(|t| t.elapsed() >= CAP_CURRENT_INTERVAL)
+    }
+
     /// Store and send the setpoint in the input field, unless it is invalid or the
     /// device is in another mode.
     fn apply_setpoint(&mut self) -> Task<Message> {
@@ -724,9 +757,10 @@ impl AppState {
         match msg {
             Message::Tick => {
                 // Roll's time domain is anchored to "now", so the window has to
-                // keep scrolling even while no samples are arriving.  Infinite's
-                // domain is the data itself and only changes when data does.
-                if self.settings.graph.time_mode == GraphTimeMode::Roll {
+                // keep scrolling even while no samples are arriving, unless collecting
+                // is paused.  Infinite's domain is the data itself and only changes
+                // when data does.
+                if self.settings.graph.time_mode == GraphTimeMode::Roll && self.paused_at.is_none() {
                     self.graph_cache.clear();
                 }
                 // ---- Mode-switch timeout & retry guard --------------------------
@@ -800,9 +834,17 @@ impl AppState {
                     }
                     // ----------------------------------------------------------------
                     let link = self.link;
+                    let cap_current = self.cap_current_due();
+                    if cap_current {
+                        self.cap_current_asked = Some(std::time::Instant::now());
+                    }
                     return Task::perform(
                         async move {
-                            match dev.poll().await {
+                            let mut sent = dev.poll().await;
+                            if cap_current && sent.is_ok() {
+                                sent = dev.request_cap_current().await;
+                            }
+                            match sent {
                                 Ok(_) => Message::Noop,
                                 Err(e) => {
                                     warn!("poll failed: {e}");
@@ -943,6 +985,7 @@ impl AppState {
                     self.last_status = None;
                 }
                 self.device_setpoint = None;
+                self.device_cap_current = None;
                 self.settings.last_device_id = Some(id);
                 let _ = settings::save(&self.settings);
                 self.last_data_time = Some(std::time::Instant::now());
@@ -1050,7 +1093,7 @@ impl AppState {
                     } else {
                         f32::INFINITY
                     };
-                    if !self.settings.logging_paused {
+                    if self.paused_at.is_none() {
                         self.trim_samples(now);
                         // Reuse the previous sample's mode allocation — the name
                         // only changes on an actual mode switch.
@@ -1092,7 +1135,7 @@ impl AppState {
                 }
                 DeviceEvent::CapCurrent(amps) => {
                     debug!("device CAP discharge current: {amps} A");
-                    self.device_cap_current = Some(amps);
+                    self.follow_cap_current(amps);
                 }
                 DeviceEvent::RawNotification(_) => {}
                 DeviceEvent::Disconnected => {
@@ -1400,8 +1443,8 @@ impl AppState {
                 self.usb_state = state;
             }
             Message::ToggleLogging => {
-                self.settings.logging_paused = !self.settings.logging_paused;
-                let _ = settings::save(&self.settings);
+                self.paused_at = self.paused_at.is_none().then(Local::now);
+                self.graph_cache.clear();
             }
             Message::ToggleGraphVoltage => {
                 self.settings.graph.show_voltage = !self.settings.graph.show_voltage;
@@ -1917,6 +1960,7 @@ impl AppState {
                 graph_settings.time_mode,
                 graph_settings.time_window_s,
                 self.graph_start_time,
+                self.paused_at,
                 self.settings.poll_interval_ms,
             );
             let v_toggle = toggle_btn("V", graph_settings.show_voltage, Message::ToggleGraphVoltage, COLOR_VOLTAGE);
@@ -2036,13 +2080,13 @@ impl AppState {
             }
             b
         };
-        let pause_label = if self.settings.logging_paused { t!("btn.resume").to_string() } else { t!("btn.pause").to_string() };
+        let pause_label = if self.paused_at.is_some() { t!("btn.resume").to_string() } else { t!("btn.pause").to_string() };
         let pause_btn = button(text(pause_label).size(12)).padding([4, 10]).on_press(Message::ToggleLogging);
         let samples_panel = container(
             row![
                 text(format!("{}: {}", t!("label.samples"), self.samples.len())).size(12),
                 Space::new().width(6.0),
-                if self.settings.logging_paused {
+                if self.paused_at.is_some() {
                     text("⏸").size(12)
                 } else {
                     text("⏺").size(12).color(COLOR_CURRENT)
@@ -3385,7 +3429,9 @@ mod tests {
             graph_time_input: time_window_str,
             graph_retention_input: retention_str,
             device_cap_current: None,
+            cap_current_asked: None,
             graph_start_time: None,
+            paused_at: None,
             cells_combo_state: combo_box::State::new(
                 (1u8..=20).map(|n| n.to_string()).collect(),
             ),
@@ -3801,6 +3847,24 @@ mod tests {
         let _ = state.update(Message::ApplyGraphTimeWindow);
         assert_eq!(state.samples.len(), before);
         assert!(state.graph_start_time.is_none());
+    }
+
+    #[test]
+    fn pausing_stops_the_graph_until_collecting_resumes() {
+        let mut state = test_state();
+        fill(&mut state, 10);
+
+        let _ = state.update(Message::ToggleLogging);
+        let paused_at = state.paused_at.expect("the graph stands still");
+        let _ = state.update(Message::Tick);
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, true))));
+        assert_eq!(state.paused_at, Some(paused_at));
+        assert_eq!(state.samples.len(), 10);
+
+        let _ = state.update(Message::ToggleLogging);
+        assert!(state.paused_at.is_none());
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, true))));
+        assert_eq!(state.samples.len(), 11);
     }
 
     /// Clear affects the graph's view only — the buffer behind CSV export is
@@ -4289,6 +4353,44 @@ mod tests {
         assert!(state.device_cap_current.is_none());
         let _ = state.update(Message::DeviceEvent(DeviceEvent::CapCurrent(5.000001)));
         assert_eq!(state.device_cap_current, Some(5.000001));
+    }
+
+    #[test]
+    fn cap_current_follows_the_knob_but_not_over_typed_text() {
+        let mut state = test_state();
+        state.settings.cap.current_input = "1.000".into();
+        let report = |s: &mut AppState, a| drop(s.update(Message::DeviceEvent(DeviceEvent::CapCurrent(a))));
+
+        // The first answer of a connection is what the device is set to.
+        report(&mut state, 5.000001);
+        assert_eq!(state.settings.cap.current_input, "5.000");
+        report(&mut state, 5.1);
+        assert_eq!(state.settings.cap.current_input, "5.100");
+
+        let _ = state.update(Message::CapCurrentChanged("2.5".into()));
+        report(&mut state, 5.1);
+        report(&mut state, 5.2);
+        assert_eq!(state.settings.cap.current_input, "2.5");
+
+        // After "Set" an answer from before it does not bring the old value back.
+        let _ = state.update(Message::ApplyCapCurrent);
+        report(&mut state, 5.2);
+        assert_eq!(state.settings.cap.current_input, "2.500");
+        report(&mut state, 2.5);
+        report(&mut state, 2.6);
+        assert_eq!(state.settings.cap.current_input, "2.600");
+    }
+
+    #[test]
+    fn cap_current_is_read_only_in_cap_mode() {
+        let mut state = test_state();
+        state.settings.last_mode = ModeKind::CAP;
+        state.last_status = Some(status(Mode::CC, 1.0, false));
+        assert!(!state.cap_current_due());
+        state.last_status = Some(status(Mode::CAP, 0.0, true));
+        assert!(state.cap_current_due());
+        state.cap_current_asked = Some(std::time::Instant::now());
+        assert!(!state.cap_current_due());
     }
 
     /// Regression guard for the original bug: the cutoff voltage is a local

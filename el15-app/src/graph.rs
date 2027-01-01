@@ -75,6 +75,7 @@ pub fn view_configurable<'a>(
     time_mode: GraphTimeMode,
     time_window_s: u32,
     graph_start_time: Option<DateTime<Local>>,
+    paused_at: Option<DateTime<Local>>,
     poll_interval_ms: u64,
 ) -> Element<'a, Message> {
     let chart = canvas_widget(GraphCanvas {
@@ -87,6 +88,7 @@ pub fn view_configurable<'a>(
         time_mode,
         time_window_s,
         graph_start_time,
+        paused_at,
         poll_interval_ms,
     })
     .width(Length::Fill)
@@ -112,6 +114,7 @@ struct GraphCanvas<'a> {
     time_mode: GraphTimeMode,
     time_window_s: u32,
     graph_start_time: Option<DateTime<Local>>,
+    paused_at: Option<DateTime<Local>>,
     poll_interval_ms: u64,
 }
 
@@ -156,7 +159,8 @@ impl<'a> GraphCanvas<'a> {
             Color::from_rgba(0.0, 0.0, 0.0, 0.55)
         };
 
-        let now = Local::now();
+        // While collecting is paused, Roll stands still at the moment of the pause.
+        let now = self.paused_at.unwrap_or_else(Local::now);
         let cutoff = visible_cutoff(now, self.time_mode, self.time_window_s, self.graph_start_time);
         let visible = get_visible(self.samples, cutoff);
 
@@ -1042,6 +1046,20 @@ mod tests {
         let visible = get_visible(&samples, None);
         let (_, span_ms) = time_domain(&visible, now, GraphTimeMode::Infinite, 60, None);
         assert!((span_ms - 99_000.0).abs() < 100.0, "span {span_ms}");
+    }
+
+    /// Collecting was paused for a minute: the samples keep their clock times around the gap.
+    #[test]
+    fn infinite_keeps_the_clock_time_after_a_pause() {
+        let now = Local::now();
+        let mut samples = buffer(now - Duration::seconds(70), 11, 1_000);
+        samples.extend(buffer(now, 11, 1_000));
+        let visible = get_visible(&samples, None);
+        let (t_min_ms, span_ms) = time_domain(&visible, now, GraphTimeMode::Infinite, 60, None);
+
+        let ctx = ctx_for(t_min_ms, span_ms, 800.0);
+        assert!((ctx.x_of((now - Duration::seconds(70)).timestamp_millis()) - 100.0).abs() < 1.0);
+        assert!((ctx.x_of((now - Duration::seconds(10)).timestamp_millis()) - 700.0).abs() < 1.0);
     }
 
     #[test]

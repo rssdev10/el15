@@ -272,6 +272,8 @@ pub struct AppState {
     /// hidden from the graph but kept in the buffer for CSV export.  Set here
     /// and nowhere else, so nothing but Clear can hide recorded data.
     graph_start_time: Option<DateTime<Local>>,
+    /// When collecting samples was paused in this run of the app; the graph stands still since.
+    paused_at: Option<DateTime<Local>>,
     /// Retained for the CAP cells selector, which is commented out in
     /// `battery_params_panel` because the cutoff it feeds cannot be sent
     /// over BLE. Kept so that editor can be restored as-is.
@@ -403,6 +405,7 @@ impl AppState {
             graph_retention_input: retention_str,
             device_cap_current: None,
             graph_start_time: None,
+            paused_at: None,
             cells_combo_state: combo_box::State::new((1u8..=20).map(|n| n.to_string()).collect()),
             show_flash_page: false,
             flash_file: None,
@@ -724,9 +727,10 @@ impl AppState {
         match msg {
             Message::Tick => {
                 // Roll's time domain is anchored to "now", so the window has to
-                // keep scrolling even while no samples are arriving.  Infinite's
-                // domain is the data itself and only changes when data does.
-                if self.settings.graph.time_mode == GraphTimeMode::Roll {
+                // keep scrolling even while no samples are arriving, unless collecting
+                // is paused.  Infinite's domain is the data itself and only changes
+                // when data does.
+                if self.settings.graph.time_mode == GraphTimeMode::Roll && self.paused_at.is_none() {
                     self.graph_cache.clear();
                 }
                 // ---- Mode-switch timeout & retry guard --------------------------
@@ -1401,6 +1405,8 @@ impl AppState {
             }
             Message::ToggleLogging => {
                 self.settings.logging_paused = !self.settings.logging_paused;
+                self.paused_at = self.settings.logging_paused.then(Local::now);
+                self.graph_cache.clear();
                 let _ = settings::save(&self.settings);
             }
             Message::ToggleGraphVoltage => {
@@ -1917,6 +1923,7 @@ impl AppState {
                 graph_settings.time_mode,
                 graph_settings.time_window_s,
                 self.graph_start_time,
+                self.paused_at,
                 self.settings.poll_interval_ms,
             );
             let v_toggle = toggle_btn("V", graph_settings.show_voltage, Message::ToggleGraphVoltage, COLOR_VOLTAGE);
@@ -3386,6 +3393,7 @@ mod tests {
             graph_retention_input: retention_str,
             device_cap_current: None,
             graph_start_time: None,
+            paused_at: None,
             cells_combo_state: combo_box::State::new(
                 (1u8..=20).map(|n| n.to_string()).collect(),
             ),
@@ -3801,6 +3809,24 @@ mod tests {
         let _ = state.update(Message::ApplyGraphTimeWindow);
         assert_eq!(state.samples.len(), before);
         assert!(state.graph_start_time.is_none());
+    }
+
+    #[test]
+    fn pausing_stops_the_graph_until_collecting_resumes() {
+        let mut state = test_state();
+        fill(&mut state, 10);
+
+        let _ = state.update(Message::ToggleLogging);
+        let paused_at = state.paused_at.expect("the graph stands still");
+        let _ = state.update(Message::Tick);
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, true))));
+        assert_eq!(state.paused_at, Some(paused_at));
+        assert_eq!(state.samples.len(), 10);
+
+        let _ = state.update(Message::ToggleLogging);
+        assert!(state.paused_at.is_none());
+        let _ = state.update(Message::DeviceEvent(DeviceEvent::Status(status(Mode::CC, 1.0, true))));
+        assert_eq!(state.samples.len(), 11);
     }
 
     /// Clear affects the graph's view only — the buffer behind CSV export is

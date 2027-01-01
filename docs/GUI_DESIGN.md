@@ -100,7 +100,8 @@ or the timer — those are front-panel settings. See `docs/BT_PROTOCOL.md`.
   confused. The device stores milliamps, so the readback is quantised (5.0 comes back as
   5.0000010) and must never be compared for exact equality. Shows "—" until the device answers.
 - The discharge current is **not** present in the status packet, so it is requested explicitly on
-  entering CAP mode and after every write.
+  entering CAP mode, after every write and twice a second in CAP mode. The input shows the value the
+  device reports, also after a change with its knob, unless the user is typing there.
 
 *Previously* this panel offered editable Timer, Cutoff voltage, Chemistry and Cells controls. None
 of them was ever transmitted to the device, and no BLE command exists that could transmit them —

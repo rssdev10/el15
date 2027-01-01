@@ -39,6 +39,8 @@ jobs:
   # Create the draft release once, before the matrix fans out.  Four parallel
   # jobs each calling action-gh-release on a tag with no existing release would
   # race to create it; with this job they only ever add assets to it.
+  # Every upload step needs `draft: true` too: without it the action publishes
+  # the draft after its upload, before the other platforms are built.
   create-release:
     name: create draft release
     if: startsWith(github.ref, 'refs/tags/')
@@ -81,6 +83,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           files: |
             dist/${{ steps.library.outputs.crate_name }}
             dist/${{ steps.library.outputs.crate_name }}.sha256
@@ -246,6 +249,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && runner.os != 'macOS'
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           files: |
             dist/${{ env.PACKAGE }}.zip
             dist/${{ env.PACKAGE }}.zip.sha256
@@ -254,6 +258,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && runner.os == 'macOS'
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           files: |
             dist/${{ env.PACKAGE }}.zip
             dist/${{ env.PACKAGE }}.zip.sha256

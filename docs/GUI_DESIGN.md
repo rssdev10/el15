@@ -143,8 +143,9 @@ command exists that could transmit them. Those editors are commented out in `bat
 - Traces are **min/max decimated** to at most two points per horizontal pixel. The full time span
   is always drawn — there is no cap on how many samples a plot may cover — and single-sample
   transients survive decimation.
-- A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**, so a disconnect or
-  a paused log renders as a gap instead of a straight line. An isolated reading between two gaps is
+- A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**: a disconnect or
+  a paused log is bridged by a thin dashed line from the last value to the next one, because
+  nothing was measured in between. An isolated reading between two gaps is
   drawn as a dot.
 - Time mode controls (bottom toolbar row, left-aligned):
   - **Mode toggle button** shows current mode: `⟳ Roll` or `∞ Infinite`; click to switch.
@@ -154,9 +155,9 @@ command exists that could transmit them. Those editors are commented out in `bat
     window itself, so a partly-filled window draws on the right-hand portion of the canvas rather
     than stretching to fill it. The window is clamped to the history retention setting.
     While collecting is paused (Samples panel), the graph stands still: `0` is the moment of the
-    pause. After Resume it follows the current time again, with a gap for the pause.
+    pause. After Resume it follows the current time again, with a dashed line over the pause.
   - **Infinite mode**: everything retained in the buffer since the last Clear; the window input and
-    "Set" are hidden. The labels are clock times, so a pause shows as a gap of its real length.
+    "Set" are hidden. The labels are clock times, so a pause keeps its real length.
   - **Clear button** (both modes): sets the graph's view epoch to now. Samples before the epoch are
     hidden from the graph in **both** modes, but are **not** deleted — a CSV export still contains
     them. Pressing Clear is the only action that hides recorded data from the graph.
@@ -171,7 +172,8 @@ command exists that could transmit them. Those editors are commented out in `bat
 ### 6. Samples Panel
 - Sample count
 - Last sample summary (V/I/P values)
-- Pause/Resume button (stops collecting samples and the graph; the readings above stay live)
+- Pause/Resume button (stops collecting samples and the graph; the readings above stay live;
+  not saved: the app always starts collecting)
 - Clear button (deletes all samples — unlike the chart's Clear, this discards data that would
   otherwise be exportable; it also resets the chart's view epoch)
 - Export button (saves CSV with columns: timestamp, voltage, current, power, resistance, mode)

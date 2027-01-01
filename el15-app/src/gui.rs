@@ -272,7 +272,8 @@ pub struct AppState {
     /// hidden from the graph but kept in the buffer for CSV export.  Set here
     /// and nowhere else, so nothing but Clear can hide recorded data.
     graph_start_time: Option<DateTime<Local>>,
-    /// When collecting samples was paused in this run of the app; the graph stands still since.
+    /// When collecting samples was paused; the graph stands still since. Not saved, so that
+    /// a forgotten pause does not lose the samples of the next run.
     paused_at: Option<DateTime<Local>>,
     /// Retained for the CAP cells selector, which is commented out in
     /// `battery_params_panel` because the cutoff it feeds cannot be sent
@@ -1054,7 +1055,7 @@ impl AppState {
                     } else {
                         f32::INFINITY
                     };
-                    if !self.settings.logging_paused {
+                    if self.paused_at.is_none() {
                         self.trim_samples(now);
                         // Reuse the previous sample's mode allocation — the name
                         // only changes on an actual mode switch.
@@ -1404,10 +1405,8 @@ impl AppState {
                 self.usb_state = state;
             }
             Message::ToggleLogging => {
-                self.settings.logging_paused = !self.settings.logging_paused;
-                self.paused_at = self.settings.logging_paused.then(Local::now);
+                self.paused_at = self.paused_at.is_none().then(Local::now);
                 self.graph_cache.clear();
-                let _ = settings::save(&self.settings);
             }
             Message::ToggleGraphVoltage => {
                 self.settings.graph.show_voltage = !self.settings.graph.show_voltage;
@@ -2043,13 +2042,13 @@ impl AppState {
             }
             b
         };
-        let pause_label = if self.settings.logging_paused { t!("btn.resume").to_string() } else { t!("btn.pause").to_string() };
+        let pause_label = if self.paused_at.is_some() { t!("btn.resume").to_string() } else { t!("btn.pause").to_string() };
         let pause_btn = button(text(pause_label).size(12)).padding([4, 10]).on_press(Message::ToggleLogging);
         let samples_panel = container(
             row![
                 text(format!("{}: {}", t!("label.samples"), self.samples.len())).size(12),
                 Space::new().width(6.0),
-                if self.settings.logging_paused {
+                if self.paused_at.is_some() {
                     text("⏸").size(12)
                 } else {
                     text("⏺").size(12).color(COLOR_CURRENT)

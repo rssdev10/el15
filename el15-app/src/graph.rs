@@ -52,8 +52,8 @@ const GRID_LINES: usize = 4;
 const SUB_GAP: f32 = 4.0;
 
 /// A pause longer than `GAP_FACTOR` poll intervals breaks the polyline, so a
-/// disconnect or a paused log reads as a gap instead of a straight line drawn
-/// through time when no measurement existed.
+/// disconnect or a paused log is bridged by a thin dashed line: no measurement
+/// existed in that time.
 const GAP_FACTOR: i64 = 5;
 
 /// Floor for the gap threshold, so ordinary BLE jitter at a fast poll rate does
@@ -581,7 +581,7 @@ impl Bucket {
 /// stride-sampling would step over.
 ///
 /// The returned polylines are split wherever consecutive samples are more than
-/// `ctx.gap_ms` apart, so a disconnect is drawn as a gap, not as a line.
+/// `ctx.gap_ms` apart; `bridges` gives the dashed lines between them.
 fn decimate(
     visible: &Visible<'_>,
     ctx: &PlotCtx,
@@ -630,6 +630,11 @@ fn decimate(
         segments.push(seg);
     }
     segments
+}
+
+/// The ends of the gaps between `segments`: the last point before and the first after each.
+fn bridges(segments: &[Vec<(f32, f32)>]) -> impl Iterator<Item = ((f32, f32), (f32, f32))> + '_ {
+    segments.windows(2).filter_map(|w| Some((*w[0].last()?, *w[1].first()?)))
 }
 
 // ---- Shared drawing helpers ---------------------------------------------
@@ -787,7 +792,18 @@ fn draw_trace(
     };
     let stroke = Stroke::default().with_color(color).with_width(width);
 
-    for seg in decimate(visible, ctx, &value_fn) {
+    let segments = decimate(visible, ctx, &value_fn);
+
+    let dashed = Stroke {
+        line_dash: canvas::LineDash { segments: &[4.0, 4.0], offset: 0 },
+        ..Stroke::default().with_color(color.scale_alpha(0.7)).with_width(1.0)
+    };
+    // One path for each gap: in a common path iced also draws lines between the gaps.
+    for ((x1, v1), (x2, v2)) in bridges(&segments) {
+        frame.stroke(&Path::line(Point::new(x1, y_of(v1)), Point::new(x2, y_of(v2))), dashed);
+    }
+
+    for seg in segments {
         // A run isolated between two gaps has no line to draw — mark it so a
         // lone reading after a dropout is still visible.
         if seg.len() == 1 {
@@ -1150,7 +1166,15 @@ mod tests {
         let ctx = ctx_for(visible.first().unwrap().when.timestamp_millis(), span, 800.0);
 
         let segs = decimate(&visible, &ctx, &|s: &Sample| s.voltage);
-        assert_eq!(segs.len(), 2, "dropout must not be drawn as a straight line");
+        assert_eq!(segs.len(), 2, "dropout must not be drawn as a solid line");
+
+        // The dashed line goes from the last value before the dropout to the first after it.
+        let gaps: Vec<_> = bridges(&segs).collect();
+        assert_eq!(gaps.len(), 1);
+        let ((x1, v1), (x2, v2)) = gaps[0];
+        assert_eq!((v1, v2), (9.0, 0.0));
+        assert!((x1 - ctx.x_of(samples[9].when.timestamp_millis())).abs() < 1.0);
+        assert!((x2 - ctx.x_of(samples[10].when.timestamp_millis())).abs() < 1.0);
     }
 
     #[test]

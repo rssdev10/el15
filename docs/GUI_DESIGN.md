@@ -145,8 +145,8 @@ command exists that could transmit them. Those editors are commented out in `bat
   is always drawn — there is no cap on how many samples a plot may cover — and single-sample
   transients survive decimation.
 - A pause longer than 5 poll intervals (minimum 1.5 s) **breaks the polyline**: a disconnect or
-  a paused log is bridged by a thin dashed line from the last value to the next one, because
-  nothing was measured in between. An isolated reading between two gaps is
+  a paused log is bridged by a thin dashed line that holds the last value, followed by a
+  vertical step to the next one. A slope would suggest a change that nobody measured. An isolated reading between two gaps is
   drawn as a dot.
 - Time mode controls (bottom toolbar row, left-aligned):
   - **Mode toggle button** shows current mode: `⟳ Roll` or `∞ Infinite`; click to switch.
@@ -157,8 +157,8 @@ command exists that could transmit them. Those editors are commented out in `bat
     than stretching to fill it. The window is clamped to the history retention setting.
     While collecting is paused (Samples panel), the graph stands still: `0` is the moment of the
     pause. After Resume it follows the current time again, with a dashed line over the pause.
-    The dashed line is also drawn when the last earlier value is older than the window (the value
-    at the left edge is interpolated), and it holds the last value while no samples arrive. Only
+    The dashed line is also drawn when the last earlier value is older than the window, and while no
+    samples arrive. Only
     an empty or cleared buffer shows "no data".
   - **Infinite mode**: everything retained in the buffer since the last Clear; the window input and
     "Set" are hidden. The labels are clock times, so a pause keeps its real length.

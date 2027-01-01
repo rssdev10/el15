@@ -52,8 +52,8 @@ const GRID_LINES: usize = 4;
 const SUB_GAP: f32 = 4.0;
 
 /// A pause longer than `GAP_FACTOR` poll intervals breaks the polyline, so a
-/// disconnect or a paused log is bridged by a thin dashed line: no measurement
-/// existed in that time.
+/// disconnect or a paused log is bridged by a thin dashed line at the last value:
+/// no measurement existed in that time.
 const GAP_FACTOR: i64 = 5;
 
 /// Floor for the gap threshold, so ordinary BLE jitter at a fast poll rate does
@@ -651,7 +651,7 @@ fn bridges(segments: &[Vec<(f32, f32)>]) -> impl Iterator<Item = ((f32, f32), (f
 
 /// Dashed lines, as `(epoch ms, value)`, that reach the edges of the time domain.
 ///
-/// On the left, from a sample older than the domain: the value at the edge is interpolated.
+/// On the left, the value of the last sample older than the domain is held until the first new one.
 /// On the right, the last value is held until now while no new samples arrive.
 fn edge_bridges(
     visible: &Visible<'_>,
@@ -663,8 +663,7 @@ fn edge_bridges(
     let mut lines = Vec::new();
     match (visible.earlier.map(point), visible.first().map(point)) {
         (Some((t0, v0)), Some((t1, v1))) if t1 - t0 > ctx.gap_ms => {
-            let frac = (t_min - t0) as f64 / (t1 - t0) as f64;
-            lines.push(((t_min, v0 + (v1 - v0) * frac as f32), (t1, v1)));
+            lines.push(((t_min, v0), (t1, v1)));
         }
         (Some((_, v0)), None) => lines.push(((t_min, v0), (t_max, v0))),
         _ => {}
@@ -847,7 +846,13 @@ fn draw_trace(
     let edges = edge_bridges(visible, ctx, &value_fn);
     let edges = edges.iter().map(|&((t1, v1), (t2, v2))| ((ctx.x_of(t1), v1), (ctx.x_of(t2), v2)));
     for ((x1, v1), (x2, v2)) in bridges(&segments).chain(edges) {
-        frame.stroke(&Path::line(Point::new(x1, y_of(v1)), Point::new(x2, y_of(v2))), dashed);
+        // The last value is held, then it jumps to the new one: a slope would suggest a
+        // gradual change that nobody measured.
+        let corner = Point::new(x2, y_of(v1));
+        frame.stroke(&Path::line(Point::new(x1, y_of(v1)), corner), dashed);
+        if v1 != v2 {
+            frame.stroke(&Path::line(corner, Point::new(x2, y_of(v2))), stroke);
+        }
     }
 
     for seg in segments {
@@ -1242,8 +1247,8 @@ mod tests {
 
     #[test]
     fn roll_connects_to_values_older_than_the_window() {
-        // 200 s ago 0 V, now 20 V: 14 V at the left edge, 60 s ago.
-        assert_eq!(roll_edges(&[(200, 0.0), (0, 20.0)], None), [((0.0, 14.0), (60.0, 20.0))]);
+        // 200 s ago 0 V, now 20 V: still 0 V at the left edge.
+        assert_eq!(roll_edges(&[(200, 0.0), (0, 20.0)], None), [((0.0, 0.0), (60.0, 20.0))]);
         // Nothing new yet: the last value is held.
         assert_eq!(roll_edges(&[(200, 5.0)], None), [((0.0, 5.0), (60.0, 5.0))]);
         // Samples stopped 40 s ago.

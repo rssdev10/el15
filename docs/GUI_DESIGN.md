@@ -156,6 +156,9 @@ command exists that could transmit them. Those editors are commented out in `bat
     than stretching to fill it. The window is clamped to the history retention setting.
     While collecting is paused (Samples panel), the graph stands still: `0` is the moment of the
     pause. After Resume it follows the current time again, with a dashed line over the pause.
+    The dashed line is also drawn when the last earlier value is older than the window (the value
+    at the left edge is interpolated), and it holds the last value while no samples arrive. Only
+    an empty or cleared buffer shows "no data".
   - **Infinite mode**: everything retained in the buffer since the last Clear; the window input and
     "Set" are hidden. The labels are clock times, so a pause keeps its real length.
   - **Clear button** (both modes): sets the graph's view epoch to now. Samples before the epoch are

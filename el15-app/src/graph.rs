@@ -162,11 +162,10 @@ impl<'a> GraphCanvas<'a> {
         // While collecting is paused, Roll stands still at the moment of the pause.
         let now = self.paused_at.unwrap_or_else(Local::now);
         let cutoff = visible_cutoff(now, self.time_mode, self.time_window_s, self.graph_start_time);
-        let visible = get_visible(self.samples, cutoff);
+        let visible = get_visible(self.samples, cutoff).with_earlier(self.graph_start_time);
 
-        // Roll always has a domain (the window itself) even with no data in it,
-        // but there is nothing to draw, so fall through to the placeholder.
-        if visible.is_empty() {
+        // A Roll window without samples still shows the last earlier value as a dashed line.
+        if visible.is_empty() && visible.earlier.is_none() {
             draw_no_data(frame, size, axis_color);
             return;
         }
@@ -221,12 +220,12 @@ impl<'a> GraphCanvas<'a> {
         let mut right_axis_index: usize = 0;
 
         if self.show_voltage {
-            let (v_min, v_max) = auto_range(visible.iter().map(|s| s.voltage), MIN_V_RANGE);
+            let (v_min, v_max) = value_range(visible, &ctx, |s| s.voltage, MIN_V_RANGE);
             draw_trace(frame, visible, &ctx, |s| s.voltage, (v_min, v_max), COLOR_VOLTAGE, 2.0);
             draw_y_axis(frame, ctx.x_off, ctx.y_off, ctx.graph_h, v_min, v_max, COLOR_VOLTAGE);
         }
         if self.show_current {
-            let (i_min, i_max) = auto_range(visible.iter().map(|s| s.current), MIN_I_RANGE);
+            let (i_min, i_max) = value_range(visible, &ctx, |s| s.current, MIN_I_RANGE);
             draw_trace(frame, visible, &ctx, |s| s.current, (i_min, i_max), COLOR_CURRENT, 2.0);
             if !self.show_voltage {
                 draw_y_axis(frame, ctx.x_off, ctx.y_off, ctx.graph_h, i_min, i_max, COLOR_CURRENT);
@@ -236,7 +235,7 @@ impl<'a> GraphCanvas<'a> {
             }
         }
         if self.show_power {
-            let (p_min, p_max) = auto_range(visible.iter().map(|s| s.power), MIN_P_RANGE);
+            let (p_min, p_max) = value_range(visible, &ctx, |s| s.power, MIN_P_RANGE);
             draw_trace(frame, visible, &ctx, |s| s.power, (p_min, p_max), COLOR_POWER, 1.5);
             if !self.show_voltage && !self.show_current {
                 draw_y_axis(frame, ctx.x_off, ctx.y_off, ctx.graph_h, p_min, p_max, COLOR_POWER);
@@ -293,7 +292,7 @@ impl<'a> GraphCanvas<'a> {
             }
 
             let (value_fn, min_range, color) = trace.spec();
-            let (axis_min, axis_max) = auto_range(visible.iter().map(value_fn), min_range);
+            let (axis_min, axis_max) = value_range(visible, &ctx, value_fn, min_range);
             draw_trace(frame, visible, &ctx, value_fn, (axis_min, axis_max), color, 2.0);
             draw_y_axis(frame, ctx.x_off, ctx.y_off, ctx.graph_h, axis_min, axis_max, color);
             draw_trace_label(frame, ctx.x_off + 4.0, ctx.y_off + 2.0, trace.label(), color);
@@ -337,7 +336,7 @@ impl<'a> GraphCanvas<'a> {
             draw_x_axis(frame, &ctx, self.time_mode, axis_color);
 
             let (value_fn, min_range, color) = trace.spec();
-            let (axis_min, axis_max) = auto_range(visible.iter().map(value_fn), min_range);
+            let (axis_min, axis_max) = value_range(visible, &ctx, value_fn, min_range);
             draw_trace(frame, visible, &ctx, value_fn, (axis_min, axis_max), color, 2.0);
             draw_y_axis(frame, ctx.x_off, ctx.y_off, ctx.graph_h, axis_min, axis_max, color);
             draw_trace_label(frame, ctx.x_off + 4.0, ctx.y_off + 2.0, trace.label(), color);
@@ -460,9 +459,22 @@ fn visible_cutoff(
 struct Visible<'a> {
     samples: &'a VecDeque<Sample>,
     start: usize,
+    /// The last sample before the cutoff, unless the user cleared it from the graph.
+    earlier: Option<&'a Sample>,
 }
 
 impl<'a> Visible<'a> {
+    /// Remember the sample before the slice, so that a dashed line can come from it.
+    /// Samples before `epoch`, set by **Clear**, stay hidden.
+    fn with_earlier(mut self, epoch: Option<DateTime<Local>>) -> Self {
+        self.earlier = self
+            .start
+            .checked_sub(1)
+            .and_then(|i| self.samples.get(i))
+            .filter(|s| epoch.is_none_or(|e| s.when >= e));
+        self
+    }
+
     fn iter(&self) -> std::collections::vec_deque::Iter<'a, Sample> {
         self.samples.range(self.start..)
     }
@@ -494,7 +506,7 @@ fn get_visible(samples: &VecDeque<Sample>, cutoff: Option<DateTime<Local>>) -> V
         None => 0,
         Some(c) => samples.partition_point(|s| s.when < c),
     };
-    Visible { samples, start }
+    Visible { samples, start, earlier: None }
 }
 
 /// The time domain to draw over, as `(t_min_ms, span_ms)`.
@@ -635,6 +647,42 @@ fn decimate(
 /// The ends of the gaps between `segments`: the last point before and the first after each.
 fn bridges(segments: &[Vec<(f32, f32)>]) -> impl Iterator<Item = ((f32, f32), (f32, f32))> + '_ {
     segments.windows(2).filter_map(|w| Some((*w[0].last()?, *w[1].first()?)))
+}
+
+/// Dashed lines, as `(epoch ms, value)`, that reach the edges of the time domain.
+///
+/// On the left, from a sample older than the domain: the value at the edge is interpolated.
+/// On the right, the last value is held until now while no new samples arrive.
+fn edge_bridges(
+    visible: &Visible<'_>,
+    ctx: &PlotCtx,
+    value_fn: impl Fn(&Sample) -> f32,
+) -> Vec<((i64, f32), (i64, f32))> {
+    let (t_min, t_max) = (ctx.t_min_ms, ctx.t_min_ms + ctx.span_ms as i64);
+    let point = |s: &Sample| (s.when.timestamp_millis(), value_fn(s));
+    let mut lines = Vec::new();
+    match (visible.earlier.map(point), visible.first().map(point)) {
+        (Some((t0, v0)), Some((t1, v1))) if t1 - t0 > ctx.gap_ms => {
+            let frac = (t_min - t0) as f64 / (t1 - t0) as f64;
+            lines.push(((t_min, v0 + (v1 - v0) * frac as f32), (t1, v1)));
+        }
+        (Some((_, v0)), None) => lines.push(((t_min, v0), (t_max, v0))),
+        _ => {}
+    }
+    if !visible.is_empty()
+        && let Some((t, v)) = visible.last().map(point)
+        && t_max - t > ctx.gap_ms
+    {
+        lines.push(((t, v), (t_max, v)));
+    }
+    lines
+}
+
+/// Axis range of a trace, including the ends of its dashed lines.
+fn value_range(visible: &Visible<'_>, ctx: &PlotCtx, value_fn: impl Fn(&Sample) -> f32, min_span: f32) -> (f32, f32) {
+    let edges = edge_bridges(visible, ctx, &value_fn);
+    let edges = edges.iter().flat_map(|&((_, v1), (_, v2))| [v1, v2]);
+    auto_range(visible.iter().map(&value_fn).chain(edges), min_span)
 }
 
 // ---- Shared drawing helpers ---------------------------------------------
@@ -781,9 +829,6 @@ fn draw_trace(
     color: Color,
     width: f32,
 ) {
-    if visible.len() < 2 {
-        return;
-    }
     let (axis_min, axis_max) = axis;
     let range = (axis_max - axis_min).max(1e-9);
     let y_of = |v: f32| {
@@ -799,7 +844,9 @@ fn draw_trace(
         ..Stroke::default().with_color(color.scale_alpha(0.7)).with_width(1.0)
     };
     // One path for each gap: in a common path iced also draws lines between the gaps.
-    for ((x1, v1), (x2, v2)) in bridges(&segments) {
+    let edges = edge_bridges(visible, ctx, &value_fn);
+    let edges = edges.iter().map(|&((t1, v1), (t2, v2))| ((ctx.x_of(t1), v1), (ctx.x_of(t2), v2)));
+    for ((x1, v1), (x2, v2)) in bridges(&segments).chain(edges) {
         frame.stroke(&Path::line(Point::new(x1, y_of(v1)), Point::new(x2, y_of(v2))), dashed);
     }
 
@@ -1175,6 +1222,40 @@ mod tests {
         assert_eq!((v1, v2), (9.0, 0.0));
         assert!((x1 - ctx.x_of(samples[9].when.timestamp_millis())).abs() < 1.0);
         assert!((x2 - ctx.x_of(samples[10].when.timestamp_millis())).abs() < 1.0);
+    }
+
+    /// Roll, 60 s window: what is dashed for samples `ages` seconds old with values `vs`.
+    fn roll_edges(samples: &[(i64, f32)], epoch_age: Option<i64>) -> Vec<((f32, f32), (f32, f32))> {
+        let now = Local::now();
+        let samples: VecDeque<_> =
+            samples.iter().map(|&(age, v)| sample_at(now - Duration::seconds(age), v)).collect();
+        let epoch = epoch_age.map(|age| now - Duration::seconds(age));
+        let cutoff = visible_cutoff(now, GraphTimeMode::Roll, 60, epoch);
+        let visible = get_visible(&samples, cutoff).with_earlier(epoch);
+        let (t_min_ms, span_ms) = time_domain(&visible, now, GraphTimeMode::Roll, 60, cutoff);
+        let ctx = ctx_for(t_min_ms, span_ms, 60.0);
+        edge_bridges(&visible, &ctx, |s| s.voltage)
+            .into_iter()
+            .map(|((t1, v1), (t2, v2))| ((ctx.x_of(t1).round(), v1.round()), (ctx.x_of(t2).round(), v2.round())))
+            .collect()
+    }
+
+    #[test]
+    fn roll_connects_to_values_older_than_the_window() {
+        // 200 s ago 0 V, now 20 V: 14 V at the left edge, 60 s ago.
+        assert_eq!(roll_edges(&[(200, 0.0), (0, 20.0)], None), [((0.0, 14.0), (60.0, 20.0))]);
+        // Nothing new yet: the last value is held.
+        assert_eq!(roll_edges(&[(200, 5.0)], None), [((0.0, 5.0), (60.0, 5.0))]);
+        // Samples stopped 40 s ago.
+        assert_eq!(roll_edges(&[(40, 5.0)], None), [((20.0, 5.0), (60.0, 5.0))]);
+        // Samples without a break across the edge need no dashed line.
+        assert_eq!(roll_edges(&[(61, 1.0), (60, 2.0), (0, 3.0)], None), []);
+    }
+
+    #[test]
+    fn dashed_lines_do_not_bring_back_cleared_samples() {
+        assert_eq!(roll_edges(&[(200, 0.0), (0, 20.0)], Some(100)), []);
+        assert_eq!(roll_edges(&[(200, 0.0)], Some(100)), []);
     }
 
     #[test]
